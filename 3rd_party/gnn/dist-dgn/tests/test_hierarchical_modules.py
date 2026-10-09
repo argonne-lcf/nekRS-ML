@@ -166,3 +166,103 @@ def test_pool_then_readout_roundtrip_grad():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ---------------------------------------------------------------------------
+# Fused-kernel layout regression tests
+#
+# SummaryReadout issues ONE SDPA call over flattened queries so the fused XPU
+# attention kernel engages (705x less memory, 18x faster -- see the class
+# docstring and tests/probe_sdpa_xpu.py). Two properties are load-bearing and
+# easy to break by accident; these tests pin them down on CPU.
+# ---------------------------------------------------------------------------
+
+
+def _readout_sdpa_calls(readout, inputs):
+    """Capture the (q, k, v, attn_mask) of every SDPA call made by forward."""
+    import hierarchical
+
+    calls = []
+    real = hierarchical.sdpa
+
+    def spy(q, k, v, attn_mask=None, **kw):
+        calls.append((q.shape, k.shape, v.shape,
+                      None if attn_mask is None else tuple(attn_mask.shape)))
+        return real(q, k, v, attn_mask=attn_mask, **kw)
+
+    hierarchical.sdpa = spy
+    try:
+        with torch.no_grad():
+            readout(*inputs)
+    finally:
+        hierarchical.sdpa = real
+    return calls
+
+
+def test_summaryreadout_issues_single_flattened_sdpa_call():
+    """Default config must make exactly one SDPA call, with queries flattened
+    to leading dim 1 and kv sharing that batch dim.
+
+    A kv leading dim > 1, or a query tensor still in per-element shape,
+    means SDPA is broadcasting kv across an element axis -- which silently
+    disqualifies the fused kernel and restores the old memory behaviour.
+    """
+    readout = SummaryReadout(HIDDEN, NUM_HEADS)   # default: no chunking
+    summary, centroids, nodes, node_pos = _make_readout_inputs()
+    ne_local, np_per, _ = nodes.shape
+    n_kv = summary.shape[0] * summary.shape[1]
+
+    calls = _readout_sdpa_calls(readout, (summary, centroids, nodes, node_pos))
+
+    assert len(calls) == 1, f"expected 1 fused SDPA call, got {len(calls)}"
+    q_shape, k_shape, v_shape, _ = calls[0]
+    assert q_shape[0] == 1, f"queries must be flattened to leading dim 1, got {q_shape}"
+    assert q_shape[2] == ne_local * np_per, (
+        f"query axis must hold all {ne_local * np_per} nodes, got {q_shape}")
+    assert k_shape[0] == 1 and v_shape[0] == 1, (
+        f"kv must share the singleton batch dim, got k={k_shape} v={v_shape}")
+    assert k_shape[2] == n_kv, f"kv length should be n_kv={n_kv}, got {k_shape}"
+
+
+def test_summaryreadout_mask_keeps_singleton_axes():
+    """The key-padding mask must stay (1, 1, 1, n_kv).
+
+    Pre-expanding it to (1, h, nq, n_kv) gives an identical result but forces
+    the math fallback and materializes the full score matrix (measured ratio
+    0.001 -> 1.001, 4x slower). Keep the singleton query/head axes and let the
+    kernel broadcast internally.
+    """
+    readout = SummaryReadout(HIDDEN, NUM_HEADS)
+    summary, centroids, nodes, node_pos = _make_readout_inputs()
+    ne_total = summary.shape[0]
+    n_kv = ne_total * summary.shape[1]
+    kpm = torch.ones(ne_total, dtype=torch.bool)
+    kpm[ne_total // 2:] = False
+
+    calls = _readout_sdpa_calls(
+        readout, (summary, centroids, nodes, node_pos, kpm))
+
+    assert len(calls) == 1
+    mask_shape = calls[0][3]
+    assert mask_shape == (1, 1, 1, n_kv), (
+        f"mask must keep singleton query/head axes; got {mask_shape}")
+
+
+def test_summaryreadout_chunked_matches_unchunked():
+    """The chunked fallback path (for non-fusing cases such as fp32 backward)
+    must agree with the single-call path to floating-point tolerance."""
+    summary, centroids, nodes, node_pos = _make_readout_inputs()
+    ne_local = nodes.shape[0]
+    kpm = torch.ones(summary.shape[0], dtype=torch.bool)
+    kpm[-1] = False
+
+    ref = SummaryReadout(HIDDEN, NUM_HEADS, query_chunk_size=0).eval()
+    for chunk in (1, 3, ne_local - 1, ne_local, ne_local + 5):
+        other = SummaryReadout(
+            HIDDEN, NUM_HEADS, query_chunk_size=chunk).eval()
+        other.load_state_dict(ref.state_dict())
+        with torch.no_grad():
+            a = ref(summary, centroids, nodes, node_pos, key_padding_mask=kpm)
+            b = other(summary, centroids, nodes, node_pos, key_padding_mask=kpm)
+        assert torch.allclose(a, b, atol=1e-6), (
+            f"chunk={chunk} disagrees with the single-call path")

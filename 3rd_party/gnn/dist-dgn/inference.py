@@ -13,17 +13,14 @@ import time
 import math
 from omegaconf import DictConfig, OmegaConf
 
-try:
-    # import mpi4py
-    # mpi4py.rc.initialize = False
-    from mpi4py import MPI
+import torch
 
+try:
+    from mpi4py import MPI
     WITH_DDP = True
 except ModuleNotFoundError as e:
     WITH_DDP = False
     pass
-
-import torch
 
 # Local imports
 import utils
