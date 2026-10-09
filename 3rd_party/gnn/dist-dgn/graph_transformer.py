@@ -561,6 +561,7 @@ class DistributedDGT(nn.Module):
                         k_summary=self.k_summary,
                         poly_order=self.poly_order,
                         readout_chunk_size=self.readout_chunk_size,
+                        mixed_precision=self.readout_mixed_precision,
                         activation_checkpointing=self.activation_checkpointing,
                     )
                 )
@@ -590,6 +591,9 @@ class DistributedDGT(nn.Module):
         self.hierarchical_interleve_freq = arch.get("hierarchical_interleve_freq", 2)
         self.k_summary = arch.get("k_summary", 4)
         self.readout_chunk_size = arch.get("readout_chunk_size", 16)
+        self.readout_mixed_precision = arch.get(
+            "readout_mixed_precision", False
+        )
         self.activation_checkpointing = arch.get(
             "activation_checkpointing", False
         )
