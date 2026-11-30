@@ -298,20 +298,37 @@ class ShootingWorkflow:
 
     def compute_fom_train(self) -> Tuple[float, float]:
         """Compute the triaing and transfer FOM from reading log files"""
-        with open(f"{self.log_dir}/train_0.out", "r") as fh:
+        fom_train = fom_transfer = None
+        with open(
+            f"{self.log_dir}/train_0.out", "r", encoding="utf-8", errors="ignore"
+        ) as fh:
             for l in fh:
                 if "FOM_train" in l:
                     fom_train = float(l.split("]:")[-1])
                 if "FOM_transfer" in l:
                     fom_transfer = float(l.split("]:")[-1])
+        missing = [
+            n
+            for n, v in (("FOM_train", fom_train), ("FOM_transfer", fom_transfer))
+            if v is None
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{', '.join(missing)} not found in {self.log_dir}/train_0.out"
+            )
         return fom_train, fom_transfer
 
     def compute_fom_inference(self) -> float:
         """Compute the inference FOM from reading log files"""
-        with open(f"{self.log_dir}/infer_0.out", "r") as fh:
+        fom_inference = None
+        with open(
+            f"{self.log_dir}/infer_0.out", "r", encoding="utf-8", errors="ignore"
+        ) as fh:
             for l in fh:
                 if "FOM_inference" in l:
                     fom_inference = float(l.split("]:")[-1])
+        if fom_inference is None:
+            raise RuntimeError(f"FOM_inference not found in {self.log_dir}/infer_0.out")
         return fom_inference
 
     def compute_fom(self) -> None:
