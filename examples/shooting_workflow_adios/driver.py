@@ -328,9 +328,7 @@ class ShootingWorkflow:
                 if "FOM_inference" in l:
                     fom_inference = float(l.split("]:")[-1])
         if fom_inference is None:
-            raise RuntimeError(
-                f"FOM_inference not found in {self.log_dir}/infer_0.out"
-            )
+            raise RuntimeError(f"FOM_inference not found in {self.log_dir}/infer_0.out")
         return fom_inference
 
     def compute_fom(self) -> None:
