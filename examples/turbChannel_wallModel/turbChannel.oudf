@@ -1,0 +1,16 @@
+// Boundary conditions
+// =============================================================================
+// Wall-model shear stress on the wall (zeroDirichletN/udfNeumann). The friction
+// velocity is supplied per boundary node through the usrwrk work array.
+void udfNeumann(bcData *bc)
+{
+  if (isField("fluid velocity")) {
+    const dfloat uTau = bc->usrwrk[bc->idxVol + 0 * bc->fieldOffset];
+
+    const dfloat ut1x = bc->uxFluid * bc->t1x + bc->uyFluid * bc->t1y + bc->uzFluid * bc->t1z;
+    const dfloat ut2x = bc->uxFluid * bc->t2x + bc->uyFluid * bc->t2y + bc->uzFluid * bc->t2z;
+
+    bc->tr1 = -(ut1x/abs(ut1x+1e-6)) * uTau * uTau;
+    bc->tr2 = -0.0;
+  }
+}

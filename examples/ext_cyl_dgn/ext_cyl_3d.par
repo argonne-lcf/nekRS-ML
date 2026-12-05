@@ -1,0 +1,29 @@
+[GENERAL]
+polynomialOrder = 3
+#startFrom = "restart.fld"+time=0
+stopAt = numSteps
+numSteps = 15000
+
+timeStepper = tombo2
+dt = targetCFL=2.0 + max=2e-2 + initial=1e-5
+
+#checkpointControl = simulationTime
+#checkpointInterval = 0
+checkpointControl = steps
+checkpointInterval = 1000
+
+regularization = hpfrt + nModes=2 + scalingCoeff=5
+
+[FLUID VELOCITY]
+viscosity = -100
+density = 1.0
+#boundaryTypeMap = v, O, W
+boundaryTypeMap = udfDirichlet, zeroNeumann, zeroDirichlet
+residualTol = 1.0e-6
+
+[FLUID PRESSURE]
+residualTol = 1.0e-5
+
+# GNN settings (gnnPolynomialOrder / gnnCondFeatures) are set in ext_cyl_3d.udf
+# via platform->options, since v26 does not accept an [ML] section.
+

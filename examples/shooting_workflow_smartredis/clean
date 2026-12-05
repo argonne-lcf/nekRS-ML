@@ -1,0 +1,6 @@
+#!/bin/bash
+
+rm -r nekRS-ML outputs
+rm affinity_* config.yaml run.sh launch_db.py stop_db.py
+rm turbChannel.par turbChannel.box turbChannel.re2
+

@@ -22,6 +22,15 @@ set(CORE_SOURCES
     src/core/advsub/advectionSubCycling.cpp
     src/core/plugins/tavg.cpp
     src/core/plugins/lpm.cpp
+    src/core/plugins/smartRedis.hpp
+    src/core/plugins/smartRedis.cpp
+    src/core/plugins/adiosStreamer.hpp
+    src/core/plugins/adiosStreamer.cpp
+    src/core/plugins/gnn.hpp
+    src/core/plugins/gnn.cpp
+    src/core/plugins/gnn_connectivity.cpp
+    src/core/plugins/trajGen.hpp
+    src/core/plugins/trajGen.cpp
     src/core/pointInterpolation/findpts/findpts.cpp
     src/core/pointInterpolation/pointInterpolation.cpp
     src/core/pointInterpolation/registerPointInterpolationKernels.cpp

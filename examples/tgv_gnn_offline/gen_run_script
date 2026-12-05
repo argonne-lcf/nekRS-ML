@@ -1,0 +1,27 @@
+#!/bin/bash
+# Generate run.sh for this case from the system-specific template nrsrun_<system>.
+# Each template already encodes its workflow variant (model, client, deployment),
+# so no extra options are needed here. run.sh is written to the current directory,
+# so run this script from the case directory.
+#
+# Usage: ./gen_run_script <system> </path/to/nekRS> <case.par> <nodes> <hh:mm>
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ $# -lt 2 ]; then
+  echo "Usage: ./gen_run_script <system> </path/to/nekRS> <case.par> <nodes> <hh:mm>"
+  echo "Available systems:"
+  for t in "$SCRIPT_DIR"/nrsrun_*; do echo "  ${t##*/nrsrun_}"; done
+  exit 1
+fi
+
+SYSTEM=$1
+export NEKRS_HOME=$2
+TEMPLATE="$SCRIPT_DIR/nrsrun_$SYSTEM"
+
+if [ ! -f "$TEMPLATE" ]; then
+  echo "No run template for system '$SYSTEM' (expected $TEMPLATE)"
+  exit 1
+fi
+
+bash "$TEMPLATE" "${@:3}"

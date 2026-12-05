@@ -152,6 +152,8 @@ set(NEKRS_GPU_MPI OFF CACHE BOOL "Enable GPU aware MPI")
 set(ENABLE_CVODE OFF CACHE BOOL "Enable CVODE support")
 set(ENABLE_ADIOS ON CACHE BOOL "Enable ADIOS support")
 set(ADIOS2_INSTALL_DIR "" CACHE STRING "ADIOS install directory")
+set(ENABLE_SMARTREDIS OFF CACHE BOOL "Enable SmartRedis support")
+set(SMARTREDIS_INSTALL_DIR "" CACHE STRING "SmartRedis install directory")
 set(NEKRS_BUILD_FLOAT ON CACHE BOOL "Build dfloat = float version")
 
 set(ENABLE_CPPTRACE OFF CACHE BOOL "Enable cpptrace for stack tracing")
@@ -240,6 +242,37 @@ if (ENABLE_ADIOS)
   add_adios()
 endif()
 
+if (ENABLE_SMARTREDIS)
+  # SmartRedis may be installed under lib or lib64 depending on the build
+  find_library(SR_LIB smartredis PATHS ${SMARTREDIS_INSTALL_DIR}/lib ${SMARTREDIS_INSTALL_DIR}/lib64 NO_DEFAULT_PATH REQUIRED)
+  # Add the SmartRedis directory to the install RPATH so nekrs and libnekrs*.so
+  # find libsmartredis.so at run time without LD_LIBRARY_PATH
+  get_filename_component(SR_LIB_DIR ${SR_LIB} DIRECTORY)
+  set(CMAKE_INSTALL_RPATH "${CMAKE_INSTALL_RPATH};${SR_LIB_DIR}")
+endif()
+
+# UDFs are compiled at run time by the installed udf/CMakeLists.txt, which does not inherit
+# the compile definitions of nekrs-lib. Record the ADIOS/SmartRedis settings so that the
+# UDF build sees the same headers configuration (e.g. adiosStreamer.hpp, smartRedis.hpp).
+set(_nekrs_udf_defs "")
+set(_nekrs_udf_incs "")
+if (ENABLE_ADIOS)
+  list(APPEND _nekrs_udf_defs NEKRS_ENABLE_ADIOS)
+  # the imported adios2 target does not always carry its include path, so use the install prefix
+  find_path(_nekrs_adios_inc adios2.h PATHS ${ADIOS2_INSTALL_DIR} PATH_SUFFIXES include NO_DEFAULT_PATH)
+  if (_nekrs_adios_inc)
+    list(APPEND _nekrs_udf_incs ${_nekrs_adios_inc})
+  endif()
+endif()
+if (ENABLE_SMARTREDIS)
+  list(APPEND _nekrs_udf_defs NEKRS_ENABLE_SMARTREDIS)
+  list(APPEND _nekrs_udf_incs ${SMARTREDIS_INSTALL_DIR}/include)
+endif()
+file(WRITE ${CMAKE_BINARY_DIR}/udf_build_config.cmake
+  "set(NEKRS_UDF_DEFINITIONS \"${_nekrs_udf_defs}\")\n"
+  "set(NEKRS_UDF_INCLUDE_DIRS \"${_nekrs_udf_incs}\")\n")
+install(FILES ${CMAKE_BINARY_DIR}/udf_build_config.cmake DESTINATION udf)
+
 add_subdirectory(3rd_party/lapack)
 
 include(cmake/nek5000.cmake)
@@ -294,6 +327,17 @@ if (ENABLE_ADIOS)
   if (NEKRS_BUILD_FLOAT)
       target_link_libraries(nekrs-lib-fp32 PUBLIC adios2::cxx_mpi)
       target_compile_definitions(nekrs-lib-fp32 PUBLIC NEKRS_ENABLE_ADIOS)
+  endif()
+endif()
+
+if (ENABLE_SMARTREDIS)
+  target_link_libraries(nekrs-lib PUBLIC ${SR_LIB})
+  target_include_directories(nekrs-lib PUBLIC ${SMARTREDIS_INSTALL_DIR}/include)
+  target_compile_definitions(nekrs-lib PUBLIC NEKRS_ENABLE_SMARTREDIS)
+  if (NEKRS_BUILD_FLOAT)
+    target_link_libraries(nekrs-lib-fp32 PUBLIC ${SR_LIB})
+    target_include_directories(nekrs-lib-fp32 PUBLIC ${SMARTREDIS_INSTALL_DIR}/include)
+    target_compile_definitions(nekrs-lib-fp32 PUBLIC NEKRS_ENABLE_SMARTREDIS)
   endif()
 endif()
 
@@ -390,6 +434,17 @@ install(DIRECTORY src/ DESTINATION include FILES_MATCHING REGEX "\.hpp$|\.h$|\.t
 install(FILES src/core/udf/CMakeLists.txt DESTINATION udf)
 install(DIRECTORY src/core/nekInterface/ DESTINATION nekInterface REGEX "\.hpp$|\.cpp$" EXCLUDE)
 install(DIRECTORY doc/ DESTINATION doc)
+
+if (ENABLE_SMARTREDIS)
+  file(GLOB SMARTREDIS_HEADERS
+    "${SMARTREDIS_INSTALL_DIR}/include/*.h"
+    "${SMARTREDIS_INSTALL_DIR}/include/*.hpp"
+    "${SMARTREDIS_INSTALL_DIR}/include/*.tcc"
+  )
+  install(FILES ${SMARTREDIS_HEADERS} DESTINATION include/plugins)
+  install(DIRECTORY ${SMARTREDIS_INSTALL_DIR}/include/hiredis DESTINATION include/plugins FILES_MATCHING REGEX "\.hpp$|\.h$|\.tpp$")
+  install(DIRECTORY ${SMARTREDIS_INSTALL_DIR}/include/sw DESTINATION include/plugins FILES_MATCHING REGEX "\.hpp$|\.h$|\.tpp$")
+endif()
 
 install(DIRECTORY scripts/ DESTINATION bin
   FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
