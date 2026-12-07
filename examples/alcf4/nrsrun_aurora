@@ -1,0 +1,110 @@
+#!/bin/bash
+set -e
+
+#--------------------------------------
+: ${QUEUE:="prod"}
+: ${NEKRS_GPU_MPI:=0}
+: ${NEKRS_BACKEND:="dpcpp"}
+: ${RANKS_FOR_BUILD:=12}
+: ${SIM_RANKS_PER_NODE:=12}
+: ${SIM_NODES:=1}
+: ${SIM_CPU_BIND_LIST:="1:8:16:24:32:40:53:60:68:76:84:92"}
+: ${OCCA_DPCPP_COMPILER_FLAGS:="-O3 -fsycl -fsycl-targets=intel_gpu_pvc -ftarget-register-alloc-mode=pvc:auto -fma"}
+: ${ONEAPI_SDK:=""}
+: ${FRAMEWORKS_MODULE:="frameworks"}
+: ${VENV_PATH:=""}
+#--------------------------------------
+
+#--------------------------------------
+# Update the .box and .par files to grow the mesh linearly with the node count.
+# A perfect square of nodes (4, 16, 64, 256, 1024) splits evenly, GX = GZ, and the
+# aspect ratio of the domain is preserved exactly. Anything else splits as evenly 
+# as it can and lands within a factor of two of the original domain dimension ratio.
+# The odd factor goes to x. Domain lengths track the element counts
+# exactly, so dx and dz -- hence the resolution and Re_tau -- are identical at
+# every scale.
+NX0=42
+NZ_PER_RANK=26
+GZ=1
+for (( f=1; f*f<=SIM_NODES; f++ )); do
+  (( SIM_NODES % f == 0 )) && GZ=${f}
+done
+GX=$(( SIM_NODES / GZ ))
+NX=$(( NX0 * GX ))
+NZ=$(( NZ_PER_RANK * SIM_RANKS_PER_NODE * GZ ))
+LX=$(echo "6.283185307 * $GX" | bc -l)
+LZ=$(echo "3.141592653 * $SIM_RANKS_PER_NODE * $GZ" | bc -l)
+echo "Mesh: ${NX} x 18 x ${NZ} = $(( NX * 18 * NZ )) elements"
+echo "      growth ${SIM_NODES}x split as ${GX} in x, ${GZ} in z; box ${LX} x 2 x ${LZ}"
+cp ${1}.box.safe ${1}.box
+sed -i "s/NX/${NX}/g" ${1}.box
+sed -i "s/NZ/${NZ}/g" ${1}.box
+sed -i "s/LX/${LX}/g" ${1}.box
+sed -i "s/LZ/${LZ}/g" ${1}.box
+sed -i "s/LX/${LX}/g" ${1}.par
+sed -i "s/LZ/${LZ}/g" ${1}.par
+
+#--------------------------------------
+# Run genbox from Nek5000 to generate the .re2 mesh file
+if [ ! -d $NEKRS_HOME/Nek5000 ]; then
+  CWD=$PWD
+  cd $NEKRS_HOME
+  git clone https://github.com/rickybalin/Nek5000.git
+  cd Nek5000/tools
+  FC=`which gfortran` ./maketools genbox
+  cd $CWD
+fi
+$NEKRS_HOME/Nek5000/bin/genbox ${1}.box ${1}
+
+#--------------------------------------
+# Setup the case
+SIM_PROCS=$(( SIM_NODES * SIM_RANKS_PER_NODE ))
+source $NEKRS_HOME/bin/nrsqsub_utils
+setup $# 1
+chk_case $SIM_PROCS
+
+#--------------------------------------
+# Generate the run script
+RFILE=run.sh
+echo "#!/bin/bash -l" > $RFILE
+echo "##PBS -S /bin/bash" >> $RFILE
+echo "##PBS -N nekrs_alcf4" >> $RFILE
+echo "##PBS -l walltime=${TIME}:00" >> $RFILE
+echo "##PBS -l select=$NODES" >> $RFILE
+echo "##PBS -l filesystems=home:flare" >> $RFILE
+echo "##PBS -k doe" >> $RFILE
+echo "##PBS -j oe" >> $RFILE
+echo "##PBS -A $PROJ_ID" >> $RFILE
+echo "##PBS -q $QUEUE" >> $RFILE
+echo "#cd \$PBS_O_WORKDIR" >> $RFILE
+
+echo -e "\nexport TZ='/usr/share/zoneinfo/US/Central'" >> $RFILE
+
+echo -e "\necho Jobid: \$PBS_JOBID" >>$RFILE
+echo "echo Running on host \`hostname\`" >>$RFILE
+echo "echo Running on nodes \`cat \$PBS_NODEFILE\`" >>$RFILE
+
+echo "module load ${FRAMEWORKS_MODULE}" >> $RFILE
+echo "module list" >> $RFILE
+
+echo -e "\nexport NEKRS_HOME=$NEKRS_HOME" >>$RFILE
+echo "export OCCA_DPCPP_COMPILER_FLAGS=\"$OCCA_DPCPP_COMPILER_FLAGS\"" >> $RFILE
+echo "export FI_CXI_RX_MATCH_MODE=hybrid # required by parRSB" >> $RFILE
+echo "export MPIR_CVAR_PROGRESS_TIMEOUT=0 # needed if long sync times between nekRS and dist-gnn" >> $RFILE
+echo "#export MPIR_CVAR_CH4_OFI_RNDV_PROTOCOL=direct # possible workaround to building FEM matrix crash with rcb partitioner" >> $RFILE
+echo "export UR_L0_USE_COPY_ENGINE=0 # temporary workaround waiting on bugfix in runtime" >> $RFILE
+
+echo -e "\nulimit -c unlimited" >> $RFILE
+
+echo -e "\n# precompilation" >> $RFILE
+echo "if [ -d .cache ]; then" >> $RFILE
+echo "  echo Cleaning up the cache" >> $RFILE
+echo "  rm -rf .cache" >> $RFILE
+echo "fi" >> $RFILE
+CMD_build="mpiexec -n ${RANKS_FOR_BUILD} -ppn ${RANKS_FOR_BUILD} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args --build-only ${SIM_PROCS}"
+add_build_CMD "$RFILE" "$CMD_build" "$SIM_PROCS"
+
+echo -e "\n# actual run" >>$RFILE
+echo "mpiexec -n ${SIM_PROCS} -ppn ${SIM_RANKS_PER_NODE} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args" >> $RFILE
+chmod u+x $RFILE
+
