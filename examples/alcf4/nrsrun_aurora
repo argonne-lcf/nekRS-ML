@@ -105,6 +105,9 @@ CMD_build="mpiexec -n ${RANKS_FOR_BUILD} -ppn ${RANKS_FOR_BUILD} --cpu-bind list
 add_build_CMD "$RFILE" "$CMD_build" "$SIM_PROCS"
 
 echo -e "\n# actual run" >>$RFILE
-echo "mpiexec -n ${SIM_PROCS} -ppn ${SIM_RANKS_PER_NODE} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args" >> $RFILE
+echo "mpiexec -n ${SIM_PROCS} -ppn ${SIM_RANKS_PER_NODE} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args 2>&1 | tee nekrs.out" >> $RFILE
+
+echo -e "\n# print FOM" >>$RFILE
+echo "python analysis.py" >> $RFILE
 chmod u+x $RFILE
 
