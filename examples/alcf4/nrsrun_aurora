@@ -85,6 +85,7 @@ echo "echo Running on host \`hostname\`" >>$RFILE
 echo "echo Running on nodes \`cat \$PBS_NODEFILE\`" >>$RFILE
 
 echo "module load ${FRAMEWORKS_MODULE}" >> $RFILE
+echo "source ${VENV_PATH}" >> $RFILE
 echo "module list" >> $RFILE
 
 echo -e "\nexport NEKRS_HOME=$NEKRS_HOME" >>$RFILE
@@ -101,11 +102,11 @@ echo "if [ -d .cache ]; then" >> $RFILE
 echo "  echo Cleaning up the cache" >> $RFILE
 echo "  rm -rf .cache" >> $RFILE
 echo "fi" >> $RFILE
-CMD_build="mpiexec -n ${RANKS_FOR_BUILD} -ppn ${RANKS_FOR_BUILD} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args --build-only ${SIM_PROCS}"
+CMD_build="mpiexec -n ${RANKS_FOR_BUILD} -ppn ${RANKS_FOR_BUILD} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND} --build-only ${SIM_PROCS}"
 add_build_CMD "$RFILE" "$CMD_build" "$SIM_PROCS"
 
 echo -e "\n# actual run" >>$RFILE
-echo "mpiexec -n ${SIM_PROCS} -ppn ${SIM_RANKS_PER_NODE} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args 2>&1 | tee nekrs.out" >> $RFILE
+echo "mpiexec -n ${SIM_PROCS} -ppn ${SIM_RANKS_PER_NODE} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND} 2>&1 | tee nekrs.out" >> $RFILE
 
 echo -e "\n# print FOM" >>$RFILE
 echo "python analysis.py" >> $RFILE
