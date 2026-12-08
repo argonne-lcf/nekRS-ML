@@ -13,6 +13,10 @@ set -e
 #--------------------------------------
 
 #--------------------------------------
+# Copy the .par file
+cp ${1}.par.safe ${1}.par
+
+#--------------------------------------
 # Update the .box and .par files to grow the mesh linearly with the node count.
 # A perfect square of nodes (4, 16, 64, 256, 1024) splits evenly, GX = GZ, and the
 # aspect ratio of the domain is preserved exactly. Anything else splits as evenly 
