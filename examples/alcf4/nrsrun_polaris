@@ -64,16 +64,16 @@ chk_case $SIM_PROCS
 # Generate the run script
 RFILE=run.sh
 echo "#!/bin/bash -l" > $RFILE
-echo "##PBS -S /bin/bash" >> $RFILE
-echo "##PBS -N nekrs_alcf4" >> $RFILE
-echo "##PBS -l walltime=${TIME}:00" >> $RFILE
-echo "##PBS -l select=$NODES" >> $RFILE
-echo "##PBS -l filesystems=home:eagle" >> $RFILE
-echo "##PBS -k doe" >> $RFILE
-echo "##PBS -j oe" >> $RFILE
-echo "##PBS -A $PROJ_ID" >> $RFILE
-echo "##PBS -q $QUEUE" >> $RFILE
-echo "#cd \$PBS_O_WORKDIR" >> $RFILE
+echo "#PBS -S /bin/bash" >> $RFILE
+echo "#PBS -N nekrs_alcf4" >> $RFILE
+echo "#PBS -l walltime=${TIME}:00" >> $RFILE
+echo "#PBS -l select=$NODES" >> $RFILE
+echo "#PBS -l filesystems=home:eagle" >> $RFILE
+echo "#PBS -k doe" >> $RFILE
+echo "#PBS -j oe" >> $RFILE
+echo "#PBS -A $PROJ_ID" >> $RFILE
+echo "#PBS -q $QUEUE" >> $RFILE
+echo "cd \$PBS_O_WORKDIR" >> $RFILE
 
 echo -e "\nexport TZ='/usr/share/zoneinfo/US/Central'" >> $RFILE
 
