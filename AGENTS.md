@@ -20,6 +20,11 @@ Claiming otherwise is worse than saying nothing, because it is believable.
 
 See the skills at @.claude/skills/hpc-compute-node/SKILL.md for information on how to get access to Python and the ML libraries depending on the system you are on.
 
+Before running or modifying an example under `examples/`, read
+@.claude/skills/nekrs-ml-examples/SKILL.md: several input files are templates
+that the setup scripts overwrite, and some parameters are hard-coded outside
+the `.par`.
+
 ### Getting onto a compute node
 
 Ask the user -- do not submit jobs on your own initiative. If there is a job running, ask if you can use it, the job may be reserved for other work. 
