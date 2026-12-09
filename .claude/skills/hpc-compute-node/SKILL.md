@@ -62,6 +62,38 @@ waiting on it.
 On a Slurm system use `squeue -u $USER` and `srun --jobid=<id> --pty bash`
 instead; add a row here once you have confirmed the details.
 
+### Queues and submission limits
+
+Do not rely on remembered queue limits; they change. For ALCF systems, fetch
+the facility-maintained skills before choosing a queue or node count:
+
+| What | Where (github.com/argonne-lcf/alcf-agent-skillset, branch `main`) |
+|---|---|
+| Index of all skills | `INDEX.md`, machine-readable `skills.yaml` |
+| Queue table, hardware, filesystems | `systems/<aurora\|polaris\|crux>/overview.md` |
+| Login-node and submission etiquette | `agents/etiquette.md`, `agents/safety.md` |
+
+```bash
+curl -s https://raw.githubusercontent.com/argonne-lcf/alcf-agent-skillset/main/systems/aurora/overview.md
+```
+
+Those files carry a `last_verified` date. Confirm the queue you are about to
+use against the live scheduler, which is authoritative:
+
+```bash
+qstat -Qf <queue> | grep -E "resources_(min|max)\.(nodect|walltime)|max_run|max_queued"
+```
+
+Two limits that are not obvious from the tables (observed on Aurora `debug`):
+
+- Besides one *running* job per user there is one *queued* job per user, and a
+  job held on a dependency (`-W depend=...`, state `H`) counts as queued. A
+  chain of jobs therefore cannot be queued up front: submit the next one only
+  once the previous one is running (`qsub` otherwise fails with "would exceed
+  queue generic's per-user limit of jobs in 'Q' state").
+- `prod` routes only jobs of 256 nodes or more; small jobs go to `debug`,
+  `debug-scaling` or `capacity`.
+
 ## 4. Load the environment
 
 Without this there is often no `python` on the node at all.
@@ -104,6 +136,18 @@ These are not Aurora-specific; expect them on any batch system.
   afterwards. A hung MPI job holds the allocation until it expires.
 - **Allocations end mid-session.** Re-check `hostname` or re-run the queue
   command before assuming the node you used earlier is still there.
+- **`mpiexec` forwards stdin to rank 0.** A batch script that loops over a
+  list with `while read ...; do mpiexec ...; done < list` runs the first item
+  and exits cleanly, because the first `mpiexec` swallows the rest of the
+  list. Read the list on another fd (`while read -r x <&3; do ...; done 3< list`)
+  and give each launch `< /dev/null`.
+- **Do not hammer the scheduler.** When monitoring a submitted job, query it
+  (`qstat`, `squeue`) **at most once every 5 minutes**. Every query loads the
+  shared scheduler server. Between checks, follow progress through the job's
+  output files on the shared filesystem, which costs the scheduler nothing.
+  Do it with one background loop, e.g.
+  `while qstat <jobid> >/dev/null 2>&1; do sleep 300; done`, rather than
+  repeated foreground calls.
 
 ## Extending this skill
 
