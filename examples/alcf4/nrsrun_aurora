@@ -28,7 +28,7 @@ cp ${1}.par.safe ${1}.par
 # exactly, so dx and dz -- hence the resolution and Re_tau -- are identical at
 # every scale.
 NX0=42
-NZ_PER_RANK=26
+NZ_PER_RANK=26 #39 may give slightly larger FOM
 GZ=1
 for (( f=1; f*f<=SIM_NODES; f++ )); do
   (( SIM_NODES % f == 0 )) && GZ=${f}
