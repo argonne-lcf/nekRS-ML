@@ -40,6 +40,11 @@ from losses import batch_wise_mean, vlb_loss
 import postprocess
 
 log = logging.getLogger(__name__)
+
+# MPI tags for the one-shot setup-time halo exchanges in setup_halo. Kept small:
+# MPI only guarantees tags up to 32767.
+_HALO_POS_TAG = 101
+_HALO_CNF_TAG = 102
 Tensor = torch.Tensor
 NP_FLOAT_DTYPE = np.float32
 SMALL = 1e-12
@@ -417,6 +422,9 @@ class DGNTrainer:
                 "hierarchical_interleve_freq": self.cfg.hierarchical_interleve_freq,
                 "k_summary": self.cfg.k_summary,
                 "readout_chunk_size": self.cfg.readout_chunk_size,
+                "readout_mixed_precision": self.cfg.get(
+                    "readout_mixed_precision", False
+                ),
                 "activation_checkpointing": self.cfg.activation_checkpointing,
                 "name": "DGT_POLY_%d_SIZE_%d_SEED_%d"
                 % (poly, SIZE, self.cfg.seed),
@@ -1274,9 +1282,11 @@ class DGNTrainer:
                 )
                 recv_buf = np.empty((len(recv_idx), n_dim), dtype=np.float64)
                 recv_buffers[nr] = (recv_buf, recv_idx)
-                # Non-blocking sendrecv pair. Tag by (RANK,nr) ordered pair to
-                # disambiguate if multiple exchanges happen later.
-                tag = (min(RANK, nr) << 16) | max(RANK, nr)
+                # Non-blocking sendrecv pair. One message per neighbor pair and
+                # direction, matched by source, so a constant per-exchange tag
+                # suffices. (A rank-pair-encoded tag exceeds MPI_TAG_UB on
+                # Aurora MPICH at >= 12 ranks -> "Invalid tag".)
+                tag = _HALO_POS_TAG
                 req_s = COMM.Isend([send_buf, MPI.DOUBLE], dest=nr, tag=tag)
                 req_r = COMM.Irecv([recv_buf, MPI.DOUBLE], source=nr, tag=tag)
                 send_reqs.append((req_s, send_buf))
@@ -1325,7 +1335,7 @@ class DGNTrainer:
                 )
                 recv_buffers[nr] = (recv_buf, recv_idx)
                 # Different tag from the position exchange to avoid collisions.
-                tag = ((min(RANK, nr) << 16) | max(RANK, nr)) ^ 0x5A5A
+                tag = _HALO_CNF_TAG
                 req_s = COMM.Isend([send_buf, MPI.DOUBLE], dest=nr, tag=tag)
                 req_r = COMM.Irecv([recv_buf, MPI.DOUBLE], source=nr, tag=tag)
                 send_reqs.append((req_s, send_buf))
