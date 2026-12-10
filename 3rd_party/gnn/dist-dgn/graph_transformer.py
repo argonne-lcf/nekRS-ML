@@ -220,6 +220,7 @@ class DGTAttentionBlock(nn.Module):
         idx_full2reduced: torch.Tensor,
         neighboring_procs,
         SIZE,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run attention + intra-rank redistribution + halo swap + inter-rank
         redistribution on a single batch slice, stopping BEFORE the MLP
@@ -238,9 +239,12 @@ class DGTAttentionBlock(nn.Module):
 
         res = x_batch
 
-        # Expand reduced -> full
+        # Expand reduced -> full. Positions come from ``pos_elem`` when given:
+        # each element's own node coordinates, which differ from
+        # pos[idx_reduced2full] across periodic seams (one reduced node stands
+        # for copies that sit a lattice vector apart).
         x_full = x_batch[idx_reduced2full]
-        pos_full = pos[idx_reduced2full]
+        pos_full = pos_elem if pos_elem is not None else pos[idx_reduced2full]
 
         # Reshape so num_elements acts as the batch dim, nodes_per_element as seq len
         x_full = x_full.reshape(
@@ -368,6 +372,7 @@ class DGTAttentionBlock(nn.Module):
         idx_full2reduced: torch.Tensor,
         neighboring_procs,
         SIZE,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Local-only path: pre-MLP attention block + MLP residual. Preserved
         as a single-call entry point for the non-hierarchical processor stack.
@@ -388,6 +393,7 @@ class DGTAttentionBlock(nn.Module):
             idx_full2reduced,
             neighboring_procs,
             SIZE,
+            pos_elem=pos_elem,
         )
         return self._post_mlp(x_new)
 
@@ -409,6 +415,7 @@ class DGTAttentionBlock(nn.Module):
         neighboring_procs,
         SIZE,
         batch: Optional[torch.LongTensor] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if batch is None:
             batch = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
@@ -437,6 +444,7 @@ class DGTAttentionBlock(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
 
         out = torch.empty_like(x)
@@ -458,6 +466,7 @@ class DGTAttentionBlock(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
             out[mask] = x_b_new
         return out
@@ -653,6 +662,7 @@ class DistributedDGT(nn.Module):
         cond_node_features: Optional[torch.Tensor] = None,
         batch: Optional[torch.LongTensor] = None,
         debug_dump: Optional[Dict[str, Any]] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         if batch is None:
             batch = torch.zeros(
@@ -706,6 +716,7 @@ class DistributedDGT(nn.Module):
                 neighboring_procs,
                 SIZE,
                 batch=batch,
+                pos_elem=pos_elem,
             )
 
         # ~~~~ Decoder

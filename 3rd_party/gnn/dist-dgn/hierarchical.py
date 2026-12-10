@@ -506,6 +506,7 @@ class HierarchicalLayer(nn.Module):
         pos_max: torch.Tensor,
         idx_reduced2full: torch.Tensor,
         SIZE: int,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         """Return the cached graph-static dict, recomputing on first call or
         if the input tensors changed identity (multi-mesh guard).
@@ -528,6 +529,7 @@ class HierarchicalLayer(nn.Module):
             pos_max.data_ptr(),
             idx_reduced2full.data_ptr(),
             int(SIZE),
+            pos_elem.data_ptr() if pos_elem is not None else 0,
         )
         if self._static_cache is not None:
             if self._static_cache_key != key:
@@ -547,7 +549,7 @@ class HierarchicalLayer(nn.Module):
             return self._static_cache
 
         self._static_cache = self._compute_global_static(
-            pos, pos_min, pos_max, idx_reduced2full, SIZE
+            pos, pos_min, pos_max, idx_reduced2full, SIZE, pos_elem
         )
         self._static_cache_key = key
         return self._static_cache
@@ -559,6 +561,7 @@ class HierarchicalLayer(nn.Module):
         pos_max: torch.Tensor,
         idx_reduced2full: torch.Tensor,
         SIZE: int,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         """Compute the graph-static dict from scratch. Called once per mesh
         (lazily, on the first forward) by :meth:`_get_global_static`; do not
@@ -578,7 +581,9 @@ class HierarchicalLayer(nn.Module):
         ne_local = n_full // nodes_per_element
         dim = pos.shape[-1]
 
-        pos_full = pos[idx_reduced2full]
+        # Element-own coordinates (see GraphTransformer.forward ``pos_elem``):
+        # keeps elements compact across periodic seams.
+        pos_full = pos_elem if pos_elem is not None else pos[idx_reduced2full]
         pos_per_elem = pos_full.reshape(ne_local, nodes_per_element, dim)
         denom = (pos_max - pos_min).clamp(min=1e-12)
         node_pos_norm = (pos_per_elem - pos_min) / denom
@@ -740,6 +745,7 @@ class HierarchicalLayer(nn.Module):
         neighboring_procs,
         SIZE,
         batch: Optional[torch.LongTensor] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if batch is None:
             batch = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
@@ -755,7 +761,7 @@ class HierarchicalLayer(nn.Module):
         # see _get_global_static for the cache semantics and the multi-mesh
         # guard that fires if the input tensors ever change identity.
         static = self._get_global_static(
-            pos, pos_min, pos_max, idx_reduced2full, SIZE
+            pos, pos_min, pos_max, idx_reduced2full, SIZE, pos_elem
         )
 
         def per_batch(x_b: torch.Tensor) -> torch.Tensor:
@@ -774,6 +780,7 @@ class HierarchicalLayer(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
             delta = self._global_summary_for_batch(
                 x_post_attn,

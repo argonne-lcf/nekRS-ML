@@ -937,6 +937,8 @@ class DGNTrainer:
                 path_to_cond_node_features, extension=".bin"
             ).reshape((pos.shape[0], -1))
 
+        self.bc_graph = self.load_bc_data(main_path, pos.shape[0], ei.shape[1])
+
         return (
             pos,
             gli,
@@ -945,6 +947,65 @@ class DGNTrainer:
             halo_unique_mask,
             cond_node_features,
         )
+
+    def load_bc_data(self, main_path: str, n_nodes: int, n_edges: int):
+        """Load the boundary-condition files written by the nekRS gnn plugin
+        (see docs/boundary_conditions_plan.md). Returns a dict, or None when
+        plugin BCs are disabled or (plugin_bcs=auto) absent on any rank."""
+        mode = str(self.cfg.get("plugin_bcs", "auto")).lower()
+        if mode in ("false", "0", "none", "off"):
+            return None
+        suffix = "_rank_%d_size_%d" % (RANK, SIZE)
+        if self.cfg.online:
+            have = 0  # online streaming of BC arrays is not wired yet
+        else:
+            have = int(os.path.exists(main_path + "edge_disp" + suffix + ".bin"))
+        have_all = COMM.allreduce(have, op=MPI.MIN)
+        if not have_all:
+            if mode in ("true", "1", "on"):
+                raise FileNotFoundError(
+                    "plugin_bcs=true but BC files (edge_disp, periodic_shift, ...) "
+                    f"are missing in {main_path}; regenerate gnn_outputs with "
+                    "the updated nekRS gnn plugin"
+                )
+            if RANK == 0:
+                log.info("Plugin BC files not found: legacy graph setup")
+            return None
+
+        def rd(name, dtype, cols):
+            x = self.load_data(main_path + name + suffix, dtype=dtype, extension=".bin")
+            return x.reshape((-1, cols)) if cols > 1 else x.reshape(-1)
+
+        bc = {
+            "edge_disp": rd("edge_disp", np.float64, 3),
+            "pos_canonical": rd("pos_canonical", np.float64, 3),
+            "periodic_shift": rd("periodic_shift", np.float64, 3),
+            "dirichlet_mask": rd("dirichlet_mask", np.int32, 3),
+            "dirichlet_values": rd("dirichlet_values", np.float64, 3),
+            "boundary_id": rd("boundary_id", np.int32, 1),
+        }
+        assert bc["edge_disp"].shape[0] == n_edges, "edge_disp / edge_index size mismatch"
+        for k in ("pos_canonical", "periodic_shift", "dirichlet_mask",
+                  "dirichlet_values", "boundary_id"):
+            assert bc[k].shape[0] == n_nodes, f"{k} / pos_node size mismatch"
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # no data rows when not periodic
+            pv = np.loadtxt(main_path + "periodic_vectors", ndmin=2)
+        bc["periodic_vectors"] = pv.reshape(-1, 3)
+        with open(main_path + "periodic_vectors") as f:
+            bc["periodic_translational"] = " translational 1 " in f.readline() + " "
+        if RANK == 0:
+            n_dir = COMM.reduce(bc["dirichlet_mask"].sum(axis=0), op=MPI.SUM, root=0)
+            log.info(
+                "Plugin BCs: %d periodic vector(s)%s, Dirichlet node copies x/y/z = %s",
+                len(bc["periodic_vectors"]),
+                "" if bc["periodic_translational"] else " (non-translational!)",
+                n_dir.tolist(),
+            )
+        else:
+            COMM.reduce(bc["dirichlet_mask"].sum(axis=0), op=MPI.SUM, root=0)
+        return bc
 
     def setup_local_graph(self):
         """
@@ -963,9 +1024,17 @@ class DGNTrainer:
         # Address periodicity
         pos = pos.astype(NP_FLOAT_DTYPE)
         pos_orig = np.copy(pos)
-        pos = pos.astype(NP_FLOAT_DTYPE)
-        pos_orig = np.copy(pos)
-        if self.cfg.transform_x:
+        bc = self.bc_graph
+        use_transforms = bc is None
+        if bc is not None and (
+            self.cfg.transform_x or self.cfg.transform_y or self.cfg.transform_z
+        ):
+            if RANK == 0:
+                log.warning(
+                    "transform_x/y/z are deprecated and ignored: periodicity "
+                    "comes from the nekRS plugin BC files"
+                )
+        if use_transforms and self.cfg.transform_x:
             xmin_loc = np.amin(pos[:, 0])
             xmin_glob = np.zeros_like(xmin_loc)
             COMM.Allreduce(xmin_loc, xmin_glob, op=MPI.MIN)
@@ -975,7 +1044,7 @@ class DGNTrainer:
             L_x = (xmax_glob - xmin_glob) / 2.0
             pos[:, 0] = np.abs((pos[:, 0] % L_x) - L_x / 2)  # piecewise linear
 
-        if self.cfg.transform_y:
+        if use_transforms and self.cfg.transform_y:
             ymin_loc = np.amin(pos[:, 1])
             ymin_glob = np.zeros_like(ymin_loc)
             COMM.Allreduce(ymin_loc, ymin_glob, op=MPI.MIN)
@@ -985,7 +1054,7 @@ class DGNTrainer:
             L_y = (ymax_glob - ymin_glob) / 2.0
             pos[:, 1] = np.abs((pos[:, 1] % L_y) - L_y / 2)  # piecewise linear
 
-        if self.cfg.transform_z:
+        if use_transforms and self.cfg.transform_z:
             zmin_loc = np.amin(pos[:, 2])
             zmin_glob = np.zeros_like(zmin_loc)
             COMM.Allreduce(zmin_loc, zmin_glob, op=MPI.MIN)
@@ -1023,11 +1092,29 @@ class DGNTrainer:
                 cond_node_features, dtype=self.torch_dtype
             ),
         )
-        data_full.edge_index = pyg_utils.remove_self_loops(
-            data_full.edge_index
-        )[0]
-        data_full.edge_index = pyg_utils.coalesce(data_full.edge_index)
-        data_full.edge_index = pyg_utils.to_undirected(data_full.edge_index)
+        if bc is not None:
+            # Displacement tolerance for duplicate-edge consistency checks:
+            # 1e-4 of the longest edge. Periodic meshes do not match exactly
+            # across opposite faces (wirepin: ~1e-6), while a real error is of
+            # the order of an edge or a lattice vector.
+            disp_tol = 1e-4 * max(1e-12, float(np.abs(bc["edge_disp"]).max(initial=0.0)))
+            data_full.disp_tol = disp_tol
+            data_full.edge_index, data_full.edge_disp = gcon.symmetrize_edges_with_disp(
+                data_full.edge_index,
+                torch.tensor(bc["edge_disp"]),
+                data_full.pos.shape[0],
+                tol=disp_tol,
+            )
+            data_full.pos_canonical = torch.tensor(bc["pos_canonical"])
+            data_full.dirichlet_mask = torch.tensor(bc["dirichlet_mask"], dtype=torch.int64)
+            data_full.dirichlet_values = torch.tensor(bc["dirichlet_values"])
+            data_full.boundary_id = torch.tensor(bc["boundary_id"], dtype=torch.int64)
+        else:
+            data_full.edge_index = pyg_utils.remove_self_loops(
+                data_full.edge_index
+            )[0]
+            data_full.edge_index = pyg_utils.coalesce(data_full.edge_index)
+            data_full.edge_index = pyg_utils.to_undirected(data_full.edge_index)
         data_full.local_ids = torch.tensor(range(data_full.pos.shape[0]))
 
         # ~~~~ Get reduced (non-overlapping) graph and indices to go from full to reduced
@@ -1062,7 +1149,28 @@ class DGNTrainer:
             data_full, data_reduced, idx_full2reduced
         )
 
+        # Element-own node coordinates in full (element-major) layout, used
+        # by the model instead of pos[idx_reduced2full]; they differ only
+        # across periodic seams.
+        if bc is not None:
+            data_reduced.pos_elem = data_full.pos.clone()
+            data_reduced.periodic_vectors = torch.tensor(bc["periodic_vectors"])
+
         # Checks on mappings
+        if bc is not None:
+            # Coincident copies agree on their canonical position exactly
+            # (bit-identical by construction in the plugin); physical
+            # positions may differ by a lattice vector across periodic seams.
+            if not (
+                torch.equal(data_full.pos_canonical[idx_full2reduced], data_reduced.pos_canonical)
+                and torch.equal(data_reduced.pos_canonical[idx_reduced2full], data_full.pos_canonical)
+            ):
+                raise AssertionError(
+                    "RANK %d: canonical positions of coincident nodes differ "
+                    "(idx_full2reduced / idx_reduced2full mapping is wrong)" % RANK
+                )
+            return data_reduced, data_full, idx_full2reduced, idx_reduced2full
+
         try:
             assert torch.allclose(
                 data_full.pos[idx_full2reduced], data_reduced.pos
@@ -1253,7 +1361,17 @@ class DGNTrainer:
         # be partition-local: only halo-unique nodes get consistent ids across
         # ranks, interior nodes do not. Positions are stable in nekRS' mesh
         # representation (float64 from the C++ binary file).
-        pos_orig_local = self.data_reduced.pos_orig.to(torch.float64)
+        # With plugin BCs, the key is the canonical position: identical on
+        # every copy of a node, including periodic images on other ranks.
+        if getattr(self.data_reduced, "pos_canonical", None) is not None:
+            # Rounded through the model float dtype like the legacy pos_orig
+            # key, so non-periodic meshes keep the exact same noise stream.
+            pos_orig_local = (
+                self.data_reduced.pos_canonical.to(self.data_reduced.pos_orig.dtype)
+                .to(torch.float64)
+            )
+        else:
+            pos_orig_local = self.data_reduced.pos_orig.to(torch.float64)
         n_dim = pos_orig_local.shape[1]
         pos_orig_full = torch.zeros(
             n_nodes_local + n_nodes_halo, n_dim, dtype=torch.float64
@@ -1563,15 +1681,23 @@ class DGNTrainer:
             # cond_node_features is already (n_local + n_halo) with halo slots
             # populated by setup_halo's one-shot MPI exchange — no zero-pad here.
 
-        # Populate edge_attrs
-        cart = torch_geometric.transforms.Cartesian(
-            norm=False, max_value=None, cat=False
-        )
-        dist = torch_geometric.transforms.Distance(
-            norm=False, max_value=None, cat=True
-        )
-        data_graph = cart(data_graph)  # adds cartesian/component-wise distance
-        data_graph = dist(data_graph)  # adds euclidean distance
+        # Populate edge_attrs: [dx, dy, dz, |d|] with d = x(src) - x(dst)
+        if getattr(data_graph, "edge_disp", None) is not None:
+            # Physical displacement from the plugin: correct across periodic
+            # seams, same convention as PyG Cartesian (pos[row] - pos[col]).
+            disp = data_graph.edge_disp
+            data_graph.edge_attr = torch.cat(
+                [disp, torch.linalg.norm(disp, dim=1, keepdim=True)], dim=1
+            )
+        else:
+            cart = torch_geometric.transforms.Cartesian(
+                norm=False, max_value=None, cat=False
+            )
+            dist = torch_geometric.transforms.Distance(
+                norm=False, max_value=None, cat=True
+            )
+            data_graph = cart(data_graph)  # adds cartesian/component-wise distance
+            data_graph = dist(data_graph)  # adds euclidean distance
         data_graph = data_graph.to(device_for_loading)
 
         # Normalize edge_attrs by length of the longest edge
@@ -1876,6 +2002,8 @@ class DGNTrainer:
                 )
             if self.cfg.model_name == "graph_transformer":
                 graph.pos = graph.pos.to(self.device)
+                if getattr(graph, "pos_elem", None) is not None:
+                    graph.pos_elem = graph.pos_elem.to(self.device)
                 graph.global_ids = graph.global_ids.to(self.device)
                 graph.pos_min = graph.pos_min.to(self.device)
                 graph.pos_max = graph.pos_max.to(self.device)
@@ -2023,6 +2151,7 @@ class DGNTrainer:
                 else None,
                 batch=data.batch,
                 debug_dump=debug_perlayer,
+                pos_elem=getattr(graph, "pos_elem", None),
             )
         else:
             raise ValueError("Unknown model name: %s" % self.cfg.model_name)
@@ -2253,6 +2382,10 @@ class DGNTrainer:
                 ].cond_node_features.to(self.device)
             if self.cfg.model_name == "graph_transformer":
                 self.data["graph"].pos = self.data["graph"].pos.to(self.device)
+                if getattr(self.data["graph"], "pos_elem", None) is not None:
+                    self.data["graph"].pos_elem = self.data["graph"].pos_elem.to(
+                        self.device
+                    )
                 self.data["graph"].global_ids = self.data[
                     "graph"
                 ].global_ids.to(self.device)
@@ -2372,6 +2505,7 @@ class DGNTrainer:
                     if self.cfg.cond_node_features
                     else None,
                     batch=self.data["graph"].batch,
+                    pos_elem=getattr(self.data["graph"], "pos_elem", None),
                 )
             else:
                 raise ValueError("Unknown model name: %s" % self.cfg.model_name)
