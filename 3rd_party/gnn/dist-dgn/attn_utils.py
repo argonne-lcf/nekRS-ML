@@ -25,11 +25,19 @@ def apply_rope(
             coordinate). Typically ``dim == 3`` for the nekRS 3D mesh; 2D cases
             extrude with a constant z so dim is still 3.
         max_wavelength: RoPE wavelength upper bound.
+
+    Returns a tensor with the SAME last dim as ``x``. Each coordinate rotates
+    ``2 * (c // (2 * dim))`` features; when ``c`` is not a multiple of
+    ``2 * dim`` (e.g. c=32, dim=3 -> 30 rotated) the remaining tail features
+    pass through unrotated (partial RoPE) as position-independent channels.
+    Dropping them instead would shrink q/k below v's head dim, which both
+    wastes those channels and disqualifies fused SDPA kernels.
     """
     n_dim = coords.shape[-1]
     feature_dim = x.shape[-1]
 
     per_dim_features = 2 * (feature_dim // (2 * n_dim))
+    n_rotated = n_dim * per_dim_features
     rotated_chunks = []
     for i in range(n_dim):
         current_x_chunk = x[
@@ -58,5 +66,7 @@ def apply_rope(
         )
         rotated_chunks.append(rotated_chunk)
 
+    if n_rotated < feature_dim:
+        rotated_chunks.append(x[..., n_rotated:])
     result = torch.cat(rotated_chunks, dim=-1)
     return result.to(x.dtype)

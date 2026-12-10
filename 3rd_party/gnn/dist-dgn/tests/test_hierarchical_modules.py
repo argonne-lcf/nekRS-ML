@@ -343,3 +343,40 @@ def test_mixed_precision_drops_mask_when_compaction_index_given():
 def test_mixed_precision_off_by_default():
     """Default construction must leave the original path untouched."""
     assert SummaryReadout(HIDDEN, NUM_HEADS).mixed_precision is False
+
+
+# ---------------------------------------------------------------------------
+# apply_rope head-dim preservation
+#
+# With head_dim not a multiple of 2*dim (e.g. 32 with dim=3), apply_rope used
+# to DROP the tail features, so q/k reached SDPA with head_dim 30 while v kept
+# 32. Besides wasting two channels, mismatched q/k vs v head dims disqualify
+# the fused XPU flash kernel: the bf16 readout fell back to the math path
+# (measured 9.4 GB / 50 ms vs 97 MB / 16 ms at the ext_cyl shape).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("head_dim", [8, 30, 32, 64])
+def test_apply_rope_preserves_head_dim_and_passes_tail_through(head_dim):
+    from attn_utils import apply_rope
+
+    x = torch.randn(2, NUM_HEADS, 5, head_dim)
+    coords = torch.rand(2, 5, DIM)
+    out = apply_rope(x, coords)
+    assert out.shape == x.shape
+    n_rot = DIM * 2 * (head_dim // (2 * DIM))
+    assert torch.equal(out[..., n_rot:], x[..., n_rot:]), (
+        "tail features beyond the rotated block must pass through unchanged")
+    # Rotation preserves the norm of each rotated (first, second) pair block.
+    assert torch.allclose(out.norm(dim=-1), x.norm(dim=-1), atol=1e-5)
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_readout_sdpa_qk_head_dim_matches_v(mixed):
+    """q, k and v must reach SDPA with the same head dim (fusion requirement)."""
+    readout = SummaryReadout(HIDDEN, NUM_HEADS, mixed_precision=mixed)
+    calls = _readout_sdpa_calls(readout, _make_readout_inputs())
+    assert calls
+    for q_shape, k_shape, v_shape, _ in calls:
+        assert q_shape[-1] == k_shape[-1] == v_shape[-1] == HIDDEN // NUM_HEADS, (
+            f"head dims differ: q={q_shape} k={k_shape} v={v_shape}")
