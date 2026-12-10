@@ -8,11 +8,19 @@
 #include "smartRedis.hpp"
 #endif
 #include "adiosStreamer.hpp"
+#include <array>
 
 typedef struct {
-    dlong localId; 
+    dlong localId;
     hlong baseId;
     std::vector<dlong> nbrIds;
+    // Physical displacement x(nbr) - x(this node) for each entry of nbrIds,
+    // measured inside the element that produced the edge. Because coincident
+    // copies of a node (same global id) are the same physical point, a
+    // displacement can be passed between copies unchanged, so it stays
+    // correct across element and periodic seams, where coordinates of copies
+    // differ by a lattice translation.
+    std::vector<std::array<dfloat, 3>> nbrDisp;
 } graphNode_t;
 
 typedef struct {
@@ -54,12 +62,16 @@ public:
 #endif
     void gnnWriteADIOS(adios_client_t* client);
 
+    // max distinct periodic shift vectors tracked (see get_periodic_shift)
+    static constexpr int kMaxPeriodicVectors = 64;
+
 private:
     // MPI stuff 
     int rank;
     int size;
 
-    // nekrs objects 
+    // nekrs objects
+    nrs_t *nrs;           // flow solver, needed for velocity Dirichlet values
     mesh_t *nekMesh;      // fine (nekRS) mesh, needed for minDistance when GNN mesh is coarser
     dlong nekFieldOffset;  // fine mesh field offset, needed for interpolation
     ogs_t *ogs;
@@ -123,6 +135,36 @@ private:
     void get_wall_distance(dfloat* dest);
     void get_inflow_distance(dfloat* dest);
     void get_y_coordinate(dfloat* dest);
+
+    // ~~~~ Boundary-condition structure (see docs/boundary_conditions_plan.md)
+    // Periodicity: nekRS global ids already merge periodic dofs, so copies of
+    // one id can sit at different coordinates (offset by a lattice vector).
+    //   periodic_shift[n + d*N] = x_d(n) - x_d(canonical copy of id(n));
+    //   zero for non-periodic copies. Canonical copy = the ogsGsUnique owner.
+    dfloat *periodic_shift = nullptr;
+    // Coordinates of the canonical copy, N x 3. Bit-identical on every copy
+    // of a global id across all ranks (owner value + exact zeros, summed),
+    // so it is a rank-independent per-node key (e.g. for consistent noise).
+    dfloat *pos_canonical = nullptr;
+    // Distinct nonzero shifts over all ranks, each with its sign canonicalised
+    // (first nonzero component > 0). periodic_translational == false means
+    // more than kMaxPeriodicVectors distinct shifts were found (for example
+    // rotational periodicity) and the list is incomplete.
+    std::vector<std::array<dfloat, 3>> periodic_vectors;
+    bool periodic_translational = true;
+    // Per-edge physical displacement x(src) - x(dst), aligned with edge_index
+    // (src = edge_index row 0 = neighbour, dst = row 1 = owner).
+    dfloat *edge_disp = nullptr;
+    // Velocity Dirichlet BCs (per component, nekRS ellipticType semantics).
+    dlong *dirichlet_mask = nullptr;     // N x 3, 1 = Dirichlet in component d
+    dfloat *dirichlet_values = nullptr;  // N x 3, velocity at plugin time where mask == 1, else 0
+    dlong *boundary_id = nullptr;        // N, max boundary id touching the node (0 = interior)
+
+    void fill_intra_element_disp();
+    void get_periodic_shift();
+    void get_dirichlet_mask();
+    void get_dirichlet_values();
+    void write_bc_metadata(const std::string& path);
 };
 
 #endif

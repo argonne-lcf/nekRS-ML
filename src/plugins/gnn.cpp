@@ -74,6 +74,7 @@ gnn_t::gnn_t(nrs_t *nrs_, int poly_order, bool log_verbose)
     MPI_Comm_rank(comm, &rank);
     MPI_Comm_size(comm, &size);
 
+    nrs = nrs_;
     nekMesh = nrs_->mesh;
     nekFieldOffset = nrs_->fieldOffset;
     verbose = log_verbose;
@@ -179,6 +180,12 @@ gnn_t::~gnn_t()
     free(graphNodes);
     free(graphNodes_element);
     if (cond_node_features) delete[] cond_node_features;
+    delete[] periodic_shift;
+    delete[] pos_canonical;
+    delete[] edge_disp;
+    delete[] dirichlet_mask;
+    delete[] dirichlet_values;
+    delete[] boundary_id;
 }
 
 void gnn_t::gnnSetup()
@@ -192,13 +199,19 @@ void gnn_t::gnnSetup()
     }
     if (verbose) std::cout << "[RANK " << rank << "] -- using multiscale flag: " << multiscale << std::endl;
 
+    get_node_positions(); // needed by fill_intra_element_disp()
     get_graph_nodes(); // populates graphNodes
     if (multiscale) add_p1_neighbors(); // adds additional edges on mesh nodes (p=1)  
+    fill_intra_element_disp(); // physical displacement for every intra-element edge
     get_graph_nodes_element(); // populates graphNodes_element
-    get_node_positions();
     get_node_element_ids(); 
     get_node_masks();
     get_edge_index();
+
+    // Boundary-condition structure (periodicity, velocity Dirichlet)
+    get_periodic_shift();
+    get_dirichlet_mask();
+    get_dirichlet_values();
     get_edge_index_element_local();
     get_edge_index_element_local_vertex();
 
@@ -238,6 +251,15 @@ void gnn_t::gnnWrite()
     writeToFileBinary(writePath + "/global_ids" + irank + nranks + ".bin", mesh->globalIds, N, 1);
     writeToFileBinary(writePath + "/edge_index" + irank + nranks + ".bin", edge_index, num_edges, 2);
     writeToFileBinary(writePath + "/node_element_ids" + irank + nranks + ".bin", node_element_ids, N, 1);
+
+    // Boundary-condition structure (new files only; existing outputs unchanged)
+    writeToFileBinary(writePath + "/periodic_shift" + irank + nranks + ".bin", periodic_shift, N, 3);
+    writeToFileBinary(writePath + "/pos_canonical" + irank + nranks + ".bin", pos_canonical, N, 3);
+    writeToFileBinary(writePath + "/edge_disp" + irank + nranks + ".bin", edge_disp, num_edges, 3);
+    writeToFileBinary(writePath + "/dirichlet_mask" + irank + nranks + ".bin", dirichlet_mask, N, 3);
+    writeToFileBinary(writePath + "/dirichlet_values" + irank + nranks + ".bin", dirichlet_values, N, 3);
+    writeToFileBinary(writePath + "/boundary_id" + irank + nranks + ".bin", boundary_id, N, 1);
+    if (rank == 0) write_bc_metadata(writePath);
 
     // Writing number of elements, gll points per element, and product of the two  
     if (rank == 0) writeToFile(writePath + "/Np" + irank + nranks, &mesh->Np, 1, 1);
@@ -282,6 +304,20 @@ void gnn_t::gnnWriteDB(smartredis_client_t* client)
     
     // Writing edge information
     client->_client->put_tensor("edge_index" + irank + nranks, edge_index, {2,num_edg},
+                    SRTensorTypeInt32, SRMemLayoutContiguous);
+
+    // Boundary-condition structure
+    client->_client->put_tensor("periodic_shift" + irank + nranks, periodic_shift, {3,num_nodes},
+                    SRTensorTypeDouble, SRMemLayoutContiguous);
+    client->_client->put_tensor("pos_canonical" + irank + nranks, pos_canonical, {3,num_nodes},
+                    SRTensorTypeDouble, SRMemLayoutContiguous);
+    client->_client->put_tensor("edge_disp" + irank + nranks, edge_disp, {3,num_edg},
+                    SRTensorTypeDouble, SRMemLayoutContiguous);
+    client->_client->put_tensor("dirichlet_mask" + irank + nranks, dirichlet_mask, {3,num_nodes},
+                    SRTensorTypeInt32, SRMemLayoutContiguous);
+    client->_client->put_tensor("dirichlet_values" + irank + nranks, dirichlet_values, {3,num_nodes},
+                    SRTensorTypeDouble, SRMemLayoutContiguous);
+    client->_client->put_tensor("boundary_id" + irank + nranks, boundary_id, {num_nodes},
                     SRTensorTypeInt32, SRMemLayoutContiguous);
 
     // Writing some graph statistics
@@ -346,6 +382,30 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
                                                             {client->_global_num_edges * 2}, 
                                                             {client->_offset_num_edges * 2}, 
                                                             {client->_num_edges * 2});
+    auto shiftFloats = client->_write_io.DefineVariable<dfloat>("periodic_shift",
+                                                            {client->_global_N * 3},
+                                                            {client->_offset_N * 3},
+                                                            {client->_N * 3});
+    auto canonFloats = client->_write_io.DefineVariable<dfloat>("pos_canonical",
+                                                            {client->_global_N * 3},
+                                                            {client->_offset_N * 3},
+                                                            {client->_N * 3});
+    auto edgeDispFloats = client->_write_io.DefineVariable<dfloat>("edge_disp",
+                                                            {client->_global_num_edges * 3},
+                                                            {client->_offset_num_edges * 3},
+                                                            {client->_num_edges * 3});
+    auto dirMaskInts = client->_write_io.DefineVariable<dlong>("dirichlet_mask",
+                                                            {client->_global_N * 3},
+                                                            {client->_offset_N * 3},
+                                                            {client->_N * 3});
+    auto dirValFloats = client->_write_io.DefineVariable<dfloat>("dirichlet_values",
+                                                            {client->_global_N * 3},
+                                                            {client->_offset_N * 3},
+                                                            {client->_N * 3});
+    auto bidInts = client->_write_io.DefineVariable<dlong>("boundary_id",
+                                                            {client->_global_N},
+                                                            {client->_offset_N},
+                                                            {client->_N});
     auto NpInts = client->_write_io.DefineVariable<dlong>("Np", {1}, {1}, {1});
     auto NInts = client->_write_io.DefineVariable<dlong>("N", {_size}, {_rank}, {1});
     auto numedgesInts = client->_write_io.DefineVariable<dlong>("num_edges", {_size}, {_rank}, {1});
@@ -362,6 +422,12 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
     graphWriter.Put<dlong>(haloInts, halo_unique_mask);
     graphWriter.Put<hlong>(globInts, mesh->globalIds);
     graphWriter.Put<dlong>(edgeInts, edge_index);
+    graphWriter.Put<dfloat>(shiftFloats, periodic_shift);
+    graphWriter.Put<dfloat>(canonFloats, pos_canonical);
+    graphWriter.Put<dfloat>(edgeDispFloats, edge_disp);
+    graphWriter.Put<dlong>(dirMaskInts, dirichlet_mask);
+    graphWriter.Put<dfloat>(dirValFloats, dirichlet_values);
+    graphWriter.Put<dlong>(bidInts, boundary_id);
     if (rank == 0) {
         graphWriter.Put<dlong>(NpInts, &mesh->Np);
     }
@@ -604,6 +670,7 @@ void gnn_t::get_node_masks()
                             if (node_i.localId != node_j.nbrIds[k]) // no self-loops 
                             { 
                                 graphNodes[lid].nbrIds.push_back( node_j.nbrIds[k] );
+                                graphNodes[lid].nbrDisp.push_back( node_j.nbrDisp[k] ); // same physical point as node_i
                                 num_edges++; 
                             }
                         }
@@ -616,6 +683,7 @@ void gnn_t::get_node_masks()
             {
                 dlong added_id_local = graphNodes[lid].nbrIds[j]; // local id of nei 
                 hlong added_id_global = graphNodes[added_id_local].baseId; // global id of nei 
+                const std::array<dfloat, 3> added_disp = graphNodes[lid].nbrDisp[j]; // copy: vector may grow below
                 for (dlong additional_id : globalToLocalMap[added_id_global]) // for all local ids with the same global id as "added_id_global" 
                 {
                     if (std::find(  graphNodes[lid].nbrIds.begin(), 
@@ -630,6 +698,7 @@ void gnn_t::get_node_masks()
                         if (graphNodes[lid].localId != additional_id) // no self-loops 
                         { 
                             graphNodes[lid].nbrIds.push_back( additional_id );
+                            graphNodes[lid].nbrDisp.push_back( added_disp ); // coincident copy of the neighbour
                             num_edges++; 
                         }
                     }
@@ -780,6 +849,7 @@ void gnn_t::get_node_masks()
                                 if (node_i.localId != node_j.nbrIds[k]) // no self-loops 
                                 { 
                                     graphNodes[lid].nbrIds.push_back( node_j.nbrIds[k] );
+                                    graphNodes[lid].nbrDisp.push_back( node_j.nbrDisp[k] ); // same physical point as node_i
                                     num_edges++; 
                                 }
                             }
@@ -792,6 +862,7 @@ void gnn_t::get_node_masks()
                 {
                     dlong added_id_local = graphNodes[lid].nbrIds[j]; // local id of nei 
                     hlong added_id_global = graphNodes[added_id_local].baseId; // global id of nei 
+                    const std::array<dfloat, 3> added_disp = graphNodes[lid].nbrDisp[j]; // copy: vector may grow below
                     for (dlong additional_id : globalToLocalMapHalo[added_id_global]) // for all local ids with the same global id as "added_id_global" 
                     {
                         if (std::find(  graphNodes[lid].nbrIds.begin(), 
@@ -806,6 +877,7 @@ void gnn_t::get_node_masks()
                             if (graphNodes[lid].localId != additional_id) // no self-loops 
                             { 
                                 graphNodes[lid].nbrIds.push_back( additional_id );
+                                graphNodes[lid].nbrDisp.push_back( added_disp ); // coincident copy of the neighbour
                                 num_edges++; 
                             }
                         }
@@ -831,6 +903,7 @@ void gnn_t::get_edge_index()
     }
 
     edge_index = new dlong[num_edges * 2]();
+    edge_disp = new dfloat[num_edges * 3]();
 
     hlong c = 0;
     for (dlong i = 0; i < N; i++)
@@ -843,6 +916,7 @@ void gnn_t::get_edge_index()
             dlong idx_nei = graphNodes[i].nbrIds[j];
             edge_index[c+0*num_edges] = idx_nei;
             edge_index[c+1*num_edges] = idx_own;
+            for (int d = 0; d < 3; d++) edge_disp[c + d*num_edges] = graphNodes[i].nbrDisp[j][d];
             c++;
         }
     }
