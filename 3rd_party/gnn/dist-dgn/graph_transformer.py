@@ -472,17 +472,27 @@ class DGTAttentionBlock(nn.Module):
         neighboring_procs,
         SIZE,
     ):
-        """Halo swap via send/receive buffers (all_to_all variants)."""
+        """Halo swap via send/receive buffers (all_to_all variants).
+
+        ``buff_send`` / ``buff_recv`` are used only as shape/dtype templates;
+        the exchange goes through fresh per-call tensors. Writing in place into
+        the trainer's persistent buffers attaches autograd history to them, and
+        under activation checkpointing each recomputed region's graph (with its
+        saved activations) stays reachable from those buffers until they are
+        rebound next step: ~5.6 GiB extra peak per rank at ext_cyl k_summary=4.
+        """
         if SIZE > 1:
+            send = [torch.empty_like(b) for b in buff_send]
+            recv = [torch.empty_like(b) for b in buff_recv]
             for i in neighboring_procs:
                 n_send = len(mask_send[i])
-                buff_send[i][:n_send, :] = input_tensor[mask_send[i]]
+                send[i][:n_send, :] = input_tensor[mask_send[i]]
 
-            distnn.all_to_all(buff_recv, buff_send)
+            recv = distnn.all_to_all(recv, send)
 
             for i in neighboring_procs:
                 n_recv = len(mask_recv[i])
-                input_tensor[mask_recv[i]] = buff_recv[i][:n_recv, :]
+                input_tensor[mask_recv[i]] = recv[i][:n_recv, :]
 
         return input_tensor
 
