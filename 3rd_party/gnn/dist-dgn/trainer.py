@@ -525,6 +525,90 @@ class DGNTrainer:
         # shuffle order or weight init.
         self.noise_generator = torch.Generator(device=self.device)
 
+    def _dirichlet_state(self) -> Optional[Dict[str, Any]]:
+        """Device-side velocity Dirichlet data for the diffusion process, or
+        None when disabled / no plugin BCs. Built lazily (needs the field
+        normalisation stats) and cached.
+
+        mask  : (n_local, F) bool, Dirichlet entries of the selected fields
+        values: (n_local, F) normalised boundary values (0 where not masked)
+        keep  : (n_local, F) float, 1 - mask
+        n_free: global count of non-Dirichlet entries, node_degree-weighted
+                like effective_nodes (consistent multi-rank loss)
+        """
+        if hasattr(self, "_dirichlet_cache"):
+            return self._dirichlet_cache
+        self._dirichlet_cache = None
+        graph = self.data["graph"]
+        if not self.cfg.get("dirichlet_bcs", True) or getattr(graph, "dirichlet_mask", None) is None:
+            return None
+        n_f = self.cfg.input_node_features
+        n_local = int(graph.n_nodes_local)
+        mask = graph.dirichlet_mask[:n_local, :n_f].to(torch.bool)
+        mean = torch.as_tensor(self.data["stats"]["x_mean"], dtype=torch.float64).reshape(1, -1)[:, :n_f]
+        std = torch.as_tensor(self.data["stats"]["x_std"], dtype=torch.float64).reshape(1, -1)[:, :n_f]
+        vals = (graph.dirichlet_values[:n_local, :n_f].to(torch.float64) - mean) / (std + SMALL)
+        vals = torch.where(mask, vals, torch.zeros_like(vals))
+        keep = (~mask).to(self.torch_dtype)
+        deg = graph.node_degree[:n_local].to(torch.float64).cpu().unsqueeze(-1)
+        n_free = ((~mask).to(torch.float64) / deg).sum()
+        n_dir = mask.sum().to(torch.float64)
+        if SIZE > 1:
+            red = torch.stack([n_free, n_dir]).numpy()
+            COMM.Allreduce(MPI.IN_PLACE, red, op=MPI.SUM)
+            n_free, n_dir = float(red[0]), float(red[1])
+        self._dirichlet_cache = {
+            "mask": mask.to(self.device),
+            "values": vals.to(self.torch_dtype).to(self.device),
+            "keep": keep.to(self.device),
+            "n_free": float(n_free),
+            "mean": mean.to(self.torch_dtype).to(self.device),
+            "std": std.to(self.torch_dtype).to(self.device),
+        }
+        if RANK == 0:
+            log.info(
+                "Dirichlet BCs enforced in diffusion: %d Dirichlet entries (node copies x components)",
+                int(n_dir),
+            )
+        return self._dirichlet_cache
+
+    def _dirichlet_rows(self, local: Tensor, batch_size: int, n_rows: int) -> Tensor:
+        """Tile a (n_local, F) per-node tensor over a batch laid out as
+        batch_size blocks of [n_local owned | halo padding] rows; halo
+        padding rows get zeros/False."""
+        per = n_rows // batch_size
+        block = torch.zeros((per, local.shape[1]), dtype=local.dtype, device=local.device)
+        block[: local.shape[0]] = local
+        return block.repeat(batch_size, 1)
+
+    def _apply_dirichlet(self, field: Tensor, dbc: Dict[str, Any]) -> Tensor:
+        """Overwrite Dirichlet entries of a single-sample field with the
+        normalised boundary values (rows beyond n_local untouched)."""
+        n_local = dbc["mask"].shape[0]
+        head = torch.where(dbc["mask"], dbc["values"].to(field.dtype), field[:n_local])
+        return torch.cat([head, field[n_local:]], dim=0)
+
+    def _check_dirichlet_data(
+        self, dbc: Dict[str, Any], field_start: Tensor, bc_mask: Tensor, batch_size: int
+    ) -> None:
+        """Once: compare the training snapshots against the plugin's
+        boundary values at Dirichlet entries (they must agree for steady
+        Dirichlet BCs; a large deviation flags e.g. a time-varying inflow)."""
+        if getattr(self, "_dirichlet_checked", False):
+            return
+        self._dirichlet_checked = True
+        vals = self._dirichlet_rows(dbc["values"], batch_size, field_start.shape[0])
+        std = dbc["std"].reshape(1, -1)
+        dev = ((field_start - vals).abs() * std * bc_mask).max().to(torch.float64).reshape(1).cpu().numpy()
+        COMM.Allreduce(MPI.IN_PLACE, dev, op=MPI.MAX)
+        if RANK == 0:
+            msg = "Dirichlet check: max |u_data - u_bc| at Dirichlet entries = %.3e (physical units)"
+            if dev[0] > 1e-3 * float(std.max()):
+                log.warning(msg + " -- data and plugin boundary values disagree "
+                            "(time-varying Dirichlet BC?)", dev[0])
+            else:
+                log.info(msg, dev[0])
+
     def _consistent_noise(
         self,
         batch_size: int,
@@ -1142,6 +1226,24 @@ class DGNTrainer:
             data_full.dirichlet_mask = torch.tensor(bc["dirichlet_mask"], dtype=torch.int64)
             data_full.dirichlet_values = torch.tensor(bc["dirichlet_values"])
             data_full.boundary_id = torch.tensor(bc["boundary_id"], dtype=torch.int64)
+            if self.cfg.get("dirichlet_bcs", True):
+                n_f = self.cfg.input_node_features
+                if self.cfg.cond_node_features:
+                    # Appended before the reduction, so setup_halo's
+                    # exchange fills the halo rows like any cond feature.
+                    data_full.cond_node_features = torch.cat(
+                        [
+                            data_full.cond_node_features.reshape(data_full.pos.shape[0], -1),
+                            data_full.dirichlet_mask[:, :n_f].to(self.torch_dtype),
+                        ],
+                        dim=1,
+                    )
+                elif RANK == 0:
+                    log.warning(
+                        "dirichlet_bcs: cond_node_features=False, so the "
+                        "Dirichlet mask is not fed to the model (the hard "
+                        "constraint is still applied)"
+                    )
         else:
             data_full.edge_index = pyg_utils.remove_self_loops(
                 data_full.edge_index
@@ -2098,15 +2200,17 @@ class DGNTrainer:
         # node's global id, so physically-coincident nodes on different ranks
         # receive identical noise without any collective and the per-iteration
         # loss matches what a single-rank run would compute.
-        BC_mask = None  # no BCs for now
         field_start = data.x[:, : self.cfg.input_node_features]
+        dbc = self._dirichlet_state()
+        BC_mask = None
+        if dbc is not None:
+            BC_mask = self._dirichlet_rows(dbc["mask"], int(batch_size), field_start.shape[0])
+            self._check_dirichlet_data(dbc, field_start, BC_mask, int(batch_size))
         noise = self._consistent_noise(
             batch_size=int(batch_size),
             n_features=self.cfg.input_node_features,
             salt=0,
         )
-        if BC_mask is not None:
-            noise = noise * (~BC_mask)
         field_r, noise, snr = self.diffusion_process.forward(
             field_start,
             r,
@@ -2114,6 +2218,10 @@ class DGNTrainer:
             dirichlet_mask=BC_mask,
             noise=noise,
         )
+        if BC_mask is not None:
+            # Hard constraint: Dirichlet entries are clean (x_r = x_0) at
+            # every diffusion step, exactly as sample() imposes them.
+            field_r = torch.where(BC_mask, field_start, field_r)
         if self.cfg.postprocess and self.iteration % 100 == 0:
             n_local = int(graph.n_nodes_local)
             pos_owned = graph.pos[:n_local].to(torch.float32).numpy()
@@ -2223,9 +2331,18 @@ class DGNTrainer:
             COMM.Barrier()
 
         if SIZE == 1 or not self.cfg.consistency:
-            mse_term = batch_wise_mean(
-                (model_pred - mse_target) ** 2, data.batch
-            )  # Dimension (batch_size)
+            if BC_mask is None:
+                mse_term = batch_wise_mean(
+                    (model_pred - mse_target) ** 2, data.batch
+                )  # Dimension (batch_size)
+            else:
+                # Mean over non-Dirichlet entries only.
+                keep = (~BC_mask).to(model_pred.dtype)
+                num = torch.zeros(int(batch_size), dtype=model_pred.dtype, device=model_pred.device)
+                den = torch.zeros_like(num)
+                num = num.index_add(0, data.batch, (((model_pred - mse_target) ** 2) * keep).sum(dim=1))
+                den = den.index_add(0, data.batch, keep.sum(dim=1))
+                mse_term = num / den.clamp(min=1.0)
             loss = mse_term
             if self.cfg.learnable_variance:
                 # Hybrid loss function for diffusion models from the paper
@@ -2290,11 +2407,16 @@ class DGNTrainer:
                 squared_errors_local = squared_errors_local / graph.node_degree[
                     : graph.n_nodes_local
                 ].unsqueeze(-1)
+                if BC_mask is not None:
+                    # Drop Dirichlet entries; normalise by the global count
+                    # of non-Dirichlet entries (graph-static, reduced once).
+                    squared_errors_local = squared_errors_local * dbc["keep"]
+                    normaliser = dbc["n_free"]
+                else:
+                    normaliser = graph.effective_nodes * n_output_features
                 sum_squared_errors_local = squared_errors_local.sum()
                 sum_squared_errors = distnn.all_reduce(sum_squared_errors_local)
-                mse_term[batch_idx] = (
-                    1.0 / (graph.effective_nodes * n_output_features)
-                ) * sum_squared_errors
+                mse_term[batch_idx] = (1.0 / normaliser) * sum_squared_errors
             if self.cfg.verbose and RANK == 0:
                 mse_log = mse_term.detach().cpu().to(torch.float32)
                 log.info(
@@ -2446,6 +2568,7 @@ class DGNTrainer:
             salt=-1,  # distinct from any per-step salt below
             extra_counter=sc,
         )
+        dbc = self._dirichlet_state()
 
         # Dedicated halo-swap buffers sized for field_r (input_node_features
         # wide, vs the mlp_hidden_channels-wide self.buffer_* used inside
@@ -2491,6 +2614,17 @@ class DGNTrainer:
             self.buffer_recv = None
         if self.cfg.timers:
             self.update_timer("bufferInit", self.timer_step, time.time() - tic)
+
+        # Dirichlet BCs: start from the boundary values, and give the halo
+        # slots their owners' (constrained) values before the first step.
+        if dbc is not None:
+            field_r = self._apply_dirichlet(field_r, dbc)
+            if (
+                SIZE > 1
+                and self.cfg.consistency
+                and self.cfg.halo_swap_mode != "none"
+            ):
+                field_r = self.halo_swap(field_r, field_r_buf_send, field_r_buf_recv)
 
         # Prediction (de-noise step by step)
         for step in diff_process.steps[::-1]:
@@ -2571,6 +2705,11 @@ class DGNTrainer:
                 )
             else:
                 field_r = model_posterior_mean
+
+            # Dirichlet BCs: hard overwrite at every reverse step (before the
+            # halo sync, so halo copies receive the constrained values).
+            if dbc is not None:
+                field_r = self._apply_dirichlet(field_r, dbc)
 
             # Halo-sync field_r so every rank's tier-3 slot carries its
             # owner's value before the next reverse step. The node decoder is
