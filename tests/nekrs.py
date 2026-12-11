@@ -909,3 +909,76 @@ class EnsembleTest(NekRSMLTest):
                 msg=f"only {{0}} of {self._members} members finished cleanly",
             ),
         ])
+
+
+class DistDGNUnitTest(RunOnlyTest):
+    """Run the dist-dgn pytest suite (``3rd_party/gnn/dist-dgn/tests``)
+    against the installed nekRS tree on a single compute node.
+
+    The suite runs on CPU and needs no case data. It covers graph
+    symmetrization and edge displacements, periodic RoPE, the Dirichlet
+    constraint helpers, and the hierarchical attention modules.
+    """
+
+    nekrs_build = fixture(NekRSBuild, scope="environment")
+
+    def __init__(self):
+        super().__init__(1, 1)
+        self.descr = "dist-dgn unit tests (pytest)"
+        self.maintainers = ["riccardo.balin@gmail.com"]
+        self.tags = {"all", "unit", "dist-dgn", "dist_dgn_unit"}
+        # pip install plus a few seconds of tests; keep the PBS request short.
+        self.walltime = "00:20:00"
+
+    @property
+    def venv_path(self):
+        return os.path.join(self.stagedir, "_env_dist-dgn_unit")
+
+    @property
+    def tests_dir(self):
+        return os.path.join(
+            self.nekrs_home, "3rd_party", "gnn", "dist-dgn", "tests"
+        )
+
+    @run_after("setup")
+    def set_paths_exec(self):
+        self.nekrs_home = os.path.realpath(self.nekrs_build.install_path)
+        self.sourcesdir = None
+
+    @run_before("run")
+    def setup_run(self):
+        # Same venv recipe as `setup_case --model dist-dgn`: system site
+        # packages (torch, mpi4py from the frameworks module) plus the
+        # pure-Python extras. pip skips anything already provided.
+        self.prerun_cmds += [
+            f"python -m venv --system-site-packages {self.venv_path}",
+            f"source {self.venv_path}/bin/activate",
+            "pip install -q torch_geometric hydra-core pytest einops",
+        ]
+        self.env_vars |= {
+            # Keep the install tree clean: no __pycache__ or .pytest_cache.
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        self.executable = lst2cmd([
+            "python",
+            "-m",
+            "pytest",
+            "-v",
+            "-p",
+            "no:cacheprovider",
+            self.tests_dir,
+        ])
+        # pytest is a single process; run it directly on the compute node.
+        from reframe.core.backends import getlauncher
+
+        self.job.launcher = getlauncher("local")()
+
+    @sanity_function
+    def check_pytest(self):
+        return sn.all([
+            sn.assert_found(r"=+ \d+ passed", self.stdout),
+            sn.assert_not_found(
+                r"=+ .*\d+ (failed|error)", self.stdout,
+                msg="dist-dgn unit tests reported failures or errors",
+            ),
+        ])

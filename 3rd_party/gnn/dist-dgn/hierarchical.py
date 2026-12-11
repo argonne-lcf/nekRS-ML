@@ -18,8 +18,6 @@ Three modules:
 Summary tokens are allocated fresh per layer. Backend for the cross-rank
 gather is `torch.distributed.nn.functional.all_gather`, which is autograd-aware
 (vanilla `torch.distributed.all_gather` silently drops cross-rank gradients).
-Padding to `max(num_elements_per_rank) * k_summary` with an additive key
-padding mask handles uneven element counts across ranks.
 """
 
 from typing import Optional
@@ -73,6 +71,9 @@ class PerceiverPool(nn.Module):
         use_bias: bool = False,
     ):
         super().__init__()
+        # >0: first coords are fractional lattice coords (periodic RoPE),
+        # set by HierarchicalLayer.set_rope_frame.
+        self.rope_periodic_dims = 0
         assert hidden_channels % num_heads == 0
         self.hidden_channels = hidden_channels
         self.num_heads = num_heads
@@ -133,8 +134,8 @@ class PerceiverPool(nn.Module):
         kk = _split_heads(self.k_proj(kv_in), self.num_heads)
         v = _split_heads(self.v_proj(kv_in), self.num_heads)
 
-        q = apply_rope(q, latent_pos)
-        kk = apply_rope(kk, node_pos_norm)
+        q = apply_rope(q, latent_pos, periodic_dims=self.rope_periodic_dims)
+        kk = apply_rope(kk, node_pos_norm, periodic_dims=self.rope_periodic_dims)
 
         out = sdpa(q, kk, v)
         out = _merge_heads(out)
@@ -172,19 +173,30 @@ class SummaryReadout(nn.Module):
             attention matrix at roughly ``chunk * h * np * n_kv * 4 bytes``.
     """
 
+    # Query rows per SDPA call on the mixed-precision path.
+    # The XPU SDPA implementation writes OUT OF BOUNDS once the query axis
+    # gets long.
+    # 16384 leaves ~3x headroom and still fuses (measured ratio 0.067).
+    MAX_SDPA_QUERY_ROWS = 16384
+
     def __init__(
         self,
         hidden_channels: int,
         num_heads: int,
         use_bias: bool = False,
         query_chunk_size: int = DEFAULT_READOUT_CHUNK_SIZE,
+        mixed_precision: bool = False,
     ):
         super().__init__()
+        # >0: first coords are fractional lattice coords (periodic RoPE),
+        # set by HierarchicalLayer.set_rope_frame.
+        self.rope_periodic_dims = 0
         assert hidden_channels % num_heads == 0
         assert query_chunk_size >= 1
         self.hidden_channels = hidden_channels
         self.num_heads = num_heads
         self.query_chunk_size = query_chunk_size
+        self.mixed_precision = mixed_precision
 
         self.norm_q = nn.LayerNorm(hidden_channels)
         self.norm_kv = nn.LayerNorm(hidden_channels)
@@ -206,6 +218,7 @@ class SummaryReadout(nn.Module):
         nodes: torch.Tensor,
         node_pos_norm: torch.Tensor,
         key_padding_mask: Optional[torch.Tensor] = None,
+        valid_token_index: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -231,6 +244,12 @@ class SummaryReadout(nn.Module):
         h = self.num_heads
         c_per_head = c // h
 
+        if self.mixed_precision:
+            return self._forward_mixed(
+                summary, summary_centroids, nodes, node_pos_norm,
+                key_padding_mask, valid_token_index,
+            )
+
         # Keep queries in per-element shape (ne_local, np_per, C). Reshape
         # only the keys/values, which become a single shared (1, h, n_kv, c)
         # sequence broadcast across the element dim of the queries.
@@ -241,7 +260,7 @@ class SummaryReadout(nn.Module):
         q = self.q_proj(q_in)                            # (ne_local, np, C)
         q = q.reshape(ne_local, np_per, h, c_per_head).permute(0, 2, 1, 3)
         # q: (ne_local, h, np_per, c_per_head)
-        q = apply_rope(q, node_pos_norm)
+        q = apply_rope(q, node_pos_norm, periodic_dims=self.rope_periodic_dims)
 
         # Shared keys/values; placeholder element dim of 1 for SDPA + apply_rope.
         kk = self.k_proj(kv_in).reshape(n_kv, h, c_per_head).permute(1, 0, 2).unsqueeze(0)
@@ -250,7 +269,7 @@ class SummaryReadout(nn.Module):
         k_pos = (
             summary_centroids.unsqueeze(1).expand(ne_total, k, dim).reshape(n_kv, dim)
         )
-        kk = apply_rope(kk, k_pos.unsqueeze(0))
+        kk = apply_rope(kk, k_pos.unsqueeze(0), periodic_dims=self.rope_periodic_dims)
 
         # Boolean key-padding mask: True = attend, False = mask out. Built
         # once and broadcast across (chunk, h, np_per) on every SDPA call.
@@ -278,6 +297,111 @@ class SummaryReadout(nn.Module):
         out = out.permute(0, 2, 1, 3).reshape(ne_local, np_per, c)
         out = self.o_proj(out)
         return out
+
+    def _forward_mixed(
+        self,
+        summary: torch.Tensor,
+        summary_centroids: torch.Tensor,
+        nodes: torch.Tensor,
+        node_pos_norm: torch.Tensor,
+        key_padding_mask: Optional[torch.Tensor] = None,
+        valid_token_index: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """Mixed-precision cross-attention: fused bf16 SDPA, fp32 everything else.
+
+        Same mathematics as :meth:`forward`, three implementation differences,
+        each one required to reach the fused XPU kernel. All numbers below are
+        measured at the ext_cyl shape (nq=50112, n_kv=12528, H=4, D=32,
+        requires_grad=True, forward+backward) on torch 2.13 / PVC.
+
+        1. FLATTENED QUERIES. The default path keeps queries per-element,
+           ``(ne_local, h, np, d)``, and lets SDPA broadcast a
+           ``(1, h, n_kv, d)`` kv across the element axis. That broadcast
+           disqualifies fusion. Here queries are one sequence, ``(1, h, nq, d)``,
+           so q and kv share a batch dim.
+
+        2. NO attn_mask. Any mask -- bool or additive float, and even an
+           all-True mask that masks nothing -- forces the math fallback once
+           autograd is recording (9420 MB vs 98 MB, a 96x difference) and is
+           what trips the out-of-bounds write. Padded summary slots are
+           therefore removed from K/V with ``valid_token_index`` instead.
+           Softmax then runs over the same token set, so this is an exact
+           reformulation (checked in fp64: forward 2.2e-16, grads 8.9e-16).
+
+        3. autocast. ``torch.autocast`` casts only the SDPA operands to bf16.
+           Parameters, gradients and optimizer state stay fp32 -- verified:
+           with fp32 parameters, grads come back ``torch.float32``. 
+
+        Measured peak for the attention, forward+backward:
+
+            fp32, no autocast, 16384 rows : 9424 MB  ratio 3.009  materializes
+            autocast bf16,     16384 rows :  105 MB  ratio 0.067  FUSED
+            autocast bf16,     50112 rows :  214 MB  ratio 0.045  FUSED
+
+        The row cap still applies regardless (see MAX_SDPA_QUERY_ROWS).
+        """
+        ne_local, np_per, c = nodes.shape
+        ne_total, k, _ = summary.shape
+        dim = summary_centroids.shape[-1]
+        n_kv = ne_total * k
+        h = self.num_heads
+        c_per_head = c // h
+        nq = ne_local * np_per
+
+        # Projections and RoPE stay in the module dtype (fp32).
+        q_in = self.norm_q(nodes)                        # (ne_local, np, C)
+        kv_in = self.norm_kv(summary.reshape(n_kv, c))   # (n_kv, C)
+
+        # Flatten queries. RoPE is applied per (batch, position), and flat
+        # index e*np_per + p carries exactly the coordinate that (e, p)
+        # carried per-element, so the rotation is unchanged.
+        q = self.q_proj(q_in)
+        q = q.reshape(1, nq, h, c_per_head).permute(0, 2, 1, 3)
+        q = apply_rope(q, node_pos_norm.reshape(1, nq, dim), periodic_dims=self.rope_periodic_dims)
+
+        kk = self.k_proj(kv_in).reshape(n_kv, h, c_per_head).permute(1, 0, 2).unsqueeze(0)
+        v = self.v_proj(kv_in).reshape(n_kv, h, c_per_head).permute(1, 0, 2).unsqueeze(0)
+        k_pos = (
+            summary_centroids.unsqueeze(1).expand(ne_total, k, dim).reshape(n_kv, dim)
+        )
+        kk = apply_rope(kk, k_pos.unsqueeze(0), periodic_dims=self.rope_periodic_dims)
+
+        # Drop padded tokens rather than masking them (see docstring #2).
+        # Fall back to a mask only if the caller gave no index AND padding
+        # actually exists -- that path does not fuse, but stays correct.
+        attn_mask = None
+        if valid_token_index is not None:
+            kk = kk.index_select(2, valid_token_index)
+            v = v.index_select(2, valid_token_index)
+        elif key_padding_mask is not None and not bool(key_padding_mask.all()):
+            mask_per_token = (
+                key_padding_mask.unsqueeze(1).expand(ne_total, k).reshape(n_kv)
+            )
+            attn_mask = mask_per_token.to(torch.bool).view(1, 1, 1, n_kv)
+
+        chunk_rows = min(self.MAX_SDPA_QUERY_ROWS, nq)
+
+        # autocast narrows ONLY the SDPA operands; the output comes back bf16
+        # and is cast to the query dtype before o_proj, so the residual the
+        # caller adds is fp32.
+        device_type = q.device.type
+        use_amp = device_type in ("xpu", "cuda")
+        with torch.autocast(device_type, dtype=torch.bfloat16, enabled=use_amp):
+            if chunk_rows >= nq:
+                out = sdpa(q, kk, v, attn_mask=attn_mask)
+            else:
+                out = torch.cat(
+                    [
+                        sdpa(q[:, :, s:min(s + chunk_rows, nq)], kk, v,
+                             attn_mask=attn_mask)
+                        for s in range(0, nq, chunk_rows)
+                    ],
+                    dim=2,
+                )
+
+        out = out.to(q_in.dtype)
+        out = out.permute(0, 2, 1, 3).reshape(ne_local, np_per, c)
+        return self.o_proj(out)
 
 
 def _autograd_all_gather(local: torch.Tensor, world_size: int) -> torch.Tensor:
@@ -326,6 +450,7 @@ class HierarchicalLayer(nn.Module):
         use_bias: bool = False,
         readout_chunk_size: int = DEFAULT_READOUT_CHUNK_SIZE,
         activation_checkpointing: bool = False,
+        mixed_precision: bool = False,
     ):
         super().__init__()
         self.inner = inner_block
@@ -352,6 +477,7 @@ class HierarchicalLayer(nn.Module):
             num_heads=num_heads,
             use_bias=use_bias,
             query_chunk_size=readout_chunk_size,
+            mixed_precision=mixed_precision,
         )
 
         # Cache for the graph-static global-path quantities (centroids,
@@ -379,6 +505,37 @@ class HierarchicalLayer(nn.Module):
         self._static_cache = None
         self._static_cache_key = None
 
+        # Periodic RoPE frame for the global path (see set_rope_frame).
+        # Non-persistent: graph-static, rebuilt from the mesh at setup, so
+        # checkpoints are unaffected.
+        self.rope_periodic_dims = 0
+        self.register_buffer("rope_M", None, persistent=False)
+        self.register_buffer("rope_offset", None, persistent=False)
+        self.register_buffer("rope_scale", None, persistent=False)
+
+    def set_rope_frame(
+        self,
+        m: torch.Tensor,
+        offset: torch.Tensor,
+        scale: torch.Tensor,
+        periodic_dims: int,
+    ) -> None:
+        """Use periodic RoPE in the global path (pool + readout).
+
+        Positions are mapped to r = (m x - offset) / scale, whose first
+        ``periodic_dims`` components are fractional lattice coordinates
+        (attn_utils.periodic_rope_frame). Must be called before the first
+        forward (the graph-static cache is built from it).
+        """
+        if self._static_cache is not None:
+            raise RuntimeError("set_rope_frame must be called before the first forward")
+        self.rope_M = m.clone()
+        self.rope_offset = offset.clone()
+        self.rope_scale = scale.clone()
+        self.rope_periodic_dims = int(periodic_dims)
+        self.pool.rope_periodic_dims = int(periodic_dims)
+        self.readout.rope_periodic_dims = int(periodic_dims)
+
     def _get_global_static(
         self,
         pos: torch.Tensor,
@@ -386,6 +543,7 @@ class HierarchicalLayer(nn.Module):
         pos_max: torch.Tensor,
         idx_reduced2full: torch.Tensor,
         SIZE: int,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         """Return the cached graph-static dict, recomputing on first call or
         if the input tensors changed identity (multi-mesh guard).
@@ -408,6 +566,7 @@ class HierarchicalLayer(nn.Module):
             pos_max.data_ptr(),
             idx_reduced2full.data_ptr(),
             int(SIZE),
+            pos_elem.data_ptr() if pos_elem is not None else 0,
         )
         if self._static_cache is not None:
             if self._static_cache_key != key:
@@ -427,7 +586,7 @@ class HierarchicalLayer(nn.Module):
             return self._static_cache
 
         self._static_cache = self._compute_global_static(
-            pos, pos_min, pos_max, idx_reduced2full, SIZE
+            pos, pos_min, pos_max, idx_reduced2full, SIZE, pos_elem
         )
         self._static_cache_key = key
         return self._static_cache
@@ -439,6 +598,7 @@ class HierarchicalLayer(nn.Module):
         pos_max: torch.Tensor,
         idx_reduced2full: torch.Tensor,
         SIZE: int,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         """Compute the graph-static dict from scratch. Called once per mesh
         (lazily, on the first forward) by :meth:`_get_global_static`; do not
@@ -458,11 +618,25 @@ class HierarchicalLayer(nn.Module):
         ne_local = n_full // nodes_per_element
         dim = pos.shape[-1]
 
-        pos_full = pos[idx_reduced2full]
+        # Element-own coordinates (see GraphTransformer.forward ``pos_elem``):
+        # keeps elements compact across periodic seams.
+        pos_full = pos_elem if pos_elem is not None else pos[idx_reduced2full]
         pos_per_elem = pos_full.reshape(ne_local, nodes_per_element, dim)
-        denom = (pos_max - pos_min).clamp(min=1e-12)
-        node_pos_norm = (pos_per_elem - pos_min) / denom
-        centroids_norm = (pos_per_elem.mean(dim=1) - pos_min) / denom
+        if self.rope_periodic_dims > 0:
+            # Periodic RoPE coordinates. Centroids come from the element's own
+            # (compact) node coordinates, then go through the same affine map.
+            def to_frame(x: torch.Tensor) -> torch.Tensor:
+                m = self.rope_M.to(device=device, dtype=torch.float64)
+                off = self.rope_offset.to(device=device, dtype=torch.float64)
+                sc = self.rope_scale.to(device=device, dtype=torch.float64)
+                return ((x.to(torch.float64) @ m.T - off) / sc).to(pos.dtype)
+
+            node_pos_norm = to_frame(pos_per_elem)
+            centroids_norm = to_frame(pos_per_elem.to(torch.float64).mean(dim=1))
+        else:
+            denom = (pos_max - pos_min).clamp(min=1e-12)
+            node_pos_norm = (pos_per_elem - pos_min) / denom
+            centroids_norm = (pos_per_elem.mean(dim=1) - pos_min) / denom
 
         # Int-count gather (non-autograd; int tensor).
         if SIZE > 1 and dist.is_initialized():
@@ -504,6 +678,16 @@ class HierarchicalLayer(nn.Module):
         valid = arange < counts.unsqueeze(1)
         key_padding_mask = valid.reshape(SIZE * max_ne)
 
+        # Index of the valid summary TOKENS, for the mixed-precision path,
+        # which drops padded tokens instead of masking them (a mask costs
+        # fusion -- see SummaryReadout._forward_mixed). None when nothing is
+        # padded, i.e. when all ranks hold the same number of elements.
+        valid_token = key_padding_mask.repeat_interleave(self.k_summary)
+        valid_token_index = (
+            None if bool(valid_token.all())
+            else valid_token.nonzero(as_tuple=True)[0]
+        )
+
         return {
             "nodes_per_element": nodes_per_element,
             "ne_local": ne_local,
@@ -512,6 +696,7 @@ class HierarchicalLayer(nn.Module):
             "centroids_norm": centroids_norm,
             "centroids_all": centroids_all,
             "key_padding_mask": key_padding_mask,
+            "valid_token_index": valid_token_index,
         }
 
     def _global_summary_for_batch(
@@ -534,6 +719,7 @@ class HierarchicalLayer(nn.Module):
         centroids_norm = static["centroids_norm"]
         centroids_all = static["centroids_all"]
         key_padding_mask = static["key_padding_mask"]
+        valid_token_index = static.get("valid_token_index")
         device = x_post_attn.device
 
         # Reduced -> full view, then reshape to (ne_local, np, C).
@@ -573,6 +759,7 @@ class HierarchicalLayer(nn.Module):
             nodes_per_elem,
             node_pos_norm,
             key_padding_mask=key_padding_mask,
+            valid_token_index=valid_token_index,
         )
 
         # (ne_local, np, C) -> (n_full, C) -> reduced layout (N_reduced + halo, C).
@@ -607,6 +794,7 @@ class HierarchicalLayer(nn.Module):
         neighboring_procs,
         SIZE,
         batch: Optional[torch.LongTensor] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if batch is None:
             batch = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
@@ -622,7 +810,7 @@ class HierarchicalLayer(nn.Module):
         # see _get_global_static for the cache semantics and the multi-mesh
         # guard that fires if the input tensors ever change identity.
         static = self._get_global_static(
-            pos, pos_min, pos_max, idx_reduced2full, SIZE
+            pos, pos_min, pos_max, idx_reduced2full, SIZE, pos_elem
         )
 
         def per_batch(x_b: torch.Tensor) -> torch.Tensor:
@@ -641,6 +829,7 @@ class HierarchicalLayer(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
             delta = self._global_summary_for_batch(
                 x_post_attn,

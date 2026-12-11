@@ -32,6 +32,7 @@ from scheduler import ScheduledOptim
 import gnn
 import graph_transformer as gtr
 import graph_connectivity as gcon
+import dirichlet
 from client import OnlineClient
 import create_halo_info_par
 import step_sampler
@@ -40,6 +41,11 @@ from losses import batch_wise_mean, vlb_loss
 import postprocess
 
 log = logging.getLogger(__name__)
+
+# MPI tags for the one-shot setup-time halo exchanges in setup_halo. Kept small:
+# MPI only guarantees tags up to 32767.
+_HALO_POS_TAG = 101
+_HALO_CNF_TAG = 102
 Tensor = torch.Tensor
 NP_FLOAT_DTYPE = np.float32
 SMALL = 1e-12
@@ -194,6 +200,7 @@ class DGNTrainer:
                 "Built model with %i trainable parameters"
                 % (self.count_weights(self.model))
             )
+        self.setup_periodic_rope()
         self.model.to(self.device)
         self.model.to(self.torch_dtype)
         if RANK == 0:
@@ -363,6 +370,38 @@ class DGNTrainer:
             torch.save(save_dict, self.model_path)
         COMM.Barrier()
 
+    def setup_periodic_rope(self) -> None:
+        """Periodic RoPE for the global attention path, from the lattice of
+        periodic shifts reported by the nekRS plugin. No-op without plugin
+        BCs, without periodicity, or for non-hierarchical models."""
+        from attn_utils import periodic_lattice_basis, periodic_rope_frame
+
+        bc = getattr(self, "bc_graph", None)
+        if (
+            bc is None
+            or len(bc["periodic_vectors"]) == 0
+            or self.cfg.model_name != "graph_transformer"
+            or not hasattr(self.model, "set_rope_frame")
+        ):
+            return
+        if not bc["periodic_translational"]:
+            if RANK == 0:
+                log.warning(
+                    "Plugin reports non-translational periodicity: global "
+                    "attention falls back to non-periodic RoPE"
+                )
+            return
+        basis = periodic_lattice_basis(torch.tensor(bc["periodic_vectors"]))
+        graph = self.data["graph"]
+        m, offset, scale = periodic_rope_frame(basis, graph.pos_min, graph.pos_max)
+        n_layers = self.model.set_rope_frame(m, offset, scale, basis.shape[0])
+        if RANK == 0:
+            log.info(
+                "Periodic RoPE (global attention, %d layers): lattice basis %s",
+                n_layers,
+                [[round(float(c), 6) for c in row] for row in basis],
+            )
+
     def build_model(self) -> nn.Module:
         if RANK == 0:
             log.info("In build_model...")
@@ -417,6 +456,9 @@ class DGNTrainer:
                 "hierarchical_interleve_freq": self.cfg.hierarchical_interleve_freq,
                 "k_summary": self.cfg.k_summary,
                 "readout_chunk_size": self.cfg.readout_chunk_size,
+                "readout_mixed_precision": self.cfg.get(
+                    "readout_mixed_precision", False
+                ),
                 "activation_checkpointing": self.cfg.activation_checkpointing,
                 "name": "DGT_POLY_%d_SIZE_%d_SEED_%d"
                 % (poly, SIZE, self.cfg.seed),
@@ -483,6 +525,85 @@ class DGNTrainer:
         # from the global RNG so noise generation never perturbs DataLoader
         # shuffle order or weight init.
         self.noise_generator = torch.Generator(device=self.device)
+
+    def _dirichlet_state(self) -> Optional[Dict[str, Any]]:
+        """Device-side velocity Dirichlet data for the diffusion process, or
+        None when disabled / no plugin BCs. Built lazily (needs the field
+        normalisation stats) and cached.
+
+        mask  : (n_local, F) bool, Dirichlet entries of the selected fields
+        values: (n_local, F) normalised boundary values (0 where not masked)
+        keep  : (n_local, F) float, 1 - mask
+        n_free: global count of non-Dirichlet entries, node_degree-weighted
+                like effective_nodes (consistent multi-rank loss)
+        """
+        if hasattr(self, "_dirichlet_cache"):
+            return self._dirichlet_cache
+        self._dirichlet_cache = None
+        graph = self.data["graph"]
+        if not self.cfg.get("dirichlet_bcs", True) or getattr(graph, "dirichlet_mask", None) is None:
+            return None
+        n_f = self.cfg.input_node_features
+        n_local = int(graph.n_nodes_local)
+        mask = graph.dirichlet_mask[:n_local, :n_f].to(torch.bool)
+        mean = torch.as_tensor(self.data["stats"]["x_mean"], dtype=torch.float64).reshape(1, -1)[:, :n_f]
+        std = torch.as_tensor(self.data["stats"]["x_std"], dtype=torch.float64).reshape(1, -1)[:, :n_f]
+        vals = (graph.dirichlet_values[:n_local, :n_f].to(torch.float64) - mean) / (std + SMALL)
+        vals = torch.where(mask, vals, torch.zeros_like(vals))
+        keep = (~mask).to(self.torch_dtype)
+        deg = graph.node_degree[:n_local].to(torch.float64).cpu().unsqueeze(-1)
+        n_free = ((~mask).to(torch.float64) / deg).sum()
+        n_dir = mask.sum().to(torch.float64)
+        if SIZE > 1:
+            red = torch.stack([n_free, n_dir]).numpy()
+            COMM.Allreduce(MPI.IN_PLACE, red, op=MPI.SUM)
+            n_free, n_dir = float(red[0]), float(red[1])
+        self._dirichlet_cache = {
+            "mask": mask.to(self.device),
+            "values": vals.to(self.torch_dtype).to(self.device),
+            "keep": keep.to(self.device),
+            "n_free": float(n_free),
+            "mean": mean.to(self.torch_dtype).to(self.device),
+            "std": std.to(self.torch_dtype).to(self.device),
+        }
+        if RANK == 0:
+            log.info(
+                "Dirichlet BCs enforced in diffusion: %d Dirichlet entries (node copies x components)",
+                int(n_dir),
+            )
+        return self._dirichlet_cache
+
+    def _dirichlet_rows(self, local: Tensor, batch_size: int, n_rows: int) -> Tensor:
+        """Tile a (n_local, F) per-node tensor over a batch laid out as
+        batch_size blocks of [n_local owned | halo padding] rows; halo
+        padding rows get zeros/False."""
+        return dirichlet.tile_rows(local, batch_size, n_rows)
+
+    def _apply_dirichlet(self, field: Tensor, dbc: Dict[str, Any]) -> Tensor:
+        """Overwrite Dirichlet entries of a single-sample field with the
+        normalised boundary values (rows beyond n_local untouched)."""
+        return dirichlet.apply_dirichlet(field, dbc["mask"], dbc["values"])
+
+    def _check_dirichlet_data(
+        self, dbc: Dict[str, Any], field_start: Tensor, bc_mask: Tensor, batch_size: int
+    ) -> None:
+        """Once: compare the training snapshots against the plugin's
+        boundary values at Dirichlet entries (they must agree for steady
+        Dirichlet BCs; a large deviation flags e.g. a time-varying inflow)."""
+        if getattr(self, "_dirichlet_checked", False):
+            return
+        self._dirichlet_checked = True
+        vals = self._dirichlet_rows(dbc["values"], batch_size, field_start.shape[0])
+        std = dbc["std"].reshape(1, -1)
+        dev = ((field_start - vals).abs() * std * bc_mask).max().to(torch.float64).reshape(1).cpu().numpy()
+        COMM.Allreduce(MPI.IN_PLACE, dev, op=MPI.MAX)
+        if RANK == 0:
+            msg = "Dirichlet check: max |u_data - u_bc| at Dirichlet entries = %.3e (physical units)"
+            if dev[0] > 1e-3 * float(std.max()):
+                log.warning(msg + " -- data and plugin boundary values disagree "
+                            "(time-varying Dirichlet BC?)", dev[0])
+            else:
+                log.info(msg, dev[0])
 
     def _consistent_noise(
         self,
@@ -929,6 +1050,8 @@ class DGNTrainer:
                 path_to_cond_node_features, extension=".bin"
             ).reshape((pos.shape[0], -1))
 
+        self.bc_graph = self.load_bc_data(main_path, pos.shape[0], ei.shape[1])
+
         return (
             pos,
             gli,
@@ -937,6 +1060,65 @@ class DGNTrainer:
             halo_unique_mask,
             cond_node_features,
         )
+
+    def load_bc_data(self, main_path: str, n_nodes: int, n_edges: int):
+        """Load the boundary-condition files written by the nekRS gnn plugin
+        (see docs/boundary_conditions_plan.md). Returns a dict, or None when
+        plugin BCs are disabled or (plugin_bcs=auto) absent on any rank."""
+        mode = str(self.cfg.get("plugin_bcs", "auto")).lower()
+        if mode in ("false", "0", "none", "off"):
+            return None
+        suffix = "_rank_%d_size_%d" % (RANK, SIZE)
+        if self.cfg.online:
+            have = 0  # online streaming of BC arrays is not wired yet
+        else:
+            have = int(os.path.exists(main_path + "edge_disp" + suffix + ".bin"))
+        have_all = COMM.allreduce(have, op=MPI.MIN)
+        if not have_all:
+            if mode in ("true", "1", "on"):
+                raise FileNotFoundError(
+                    "plugin_bcs=true but BC files (edge_disp, periodic_shift, ...) "
+                    f"are missing in {main_path}; regenerate gnn_outputs with "
+                    "the updated nekRS gnn plugin"
+                )
+            if RANK == 0:
+                log.info("Plugin BC files not found: legacy graph setup")
+            return None
+
+        def rd(name, dtype, cols):
+            x = self.load_data(main_path + name + suffix, dtype=dtype, extension=".bin")
+            return x.reshape((-1, cols)) if cols > 1 else x.reshape(-1)
+
+        bc = {
+            "edge_disp": rd("edge_disp", np.float64, 3),
+            "pos_canonical": rd("pos_canonical", np.float64, 3),
+            "periodic_shift": rd("periodic_shift", np.float64, 3),
+            "dirichlet_mask": rd("dirichlet_mask", np.int32, 3),
+            "dirichlet_values": rd("dirichlet_values", np.float64, 3),
+            "boundary_id": rd("boundary_id", np.int32, 1),
+        }
+        assert bc["edge_disp"].shape[0] == n_edges, "edge_disp / edge_index size mismatch"
+        for k in ("pos_canonical", "periodic_shift", "dirichlet_mask",
+                  "dirichlet_values", "boundary_id"):
+            assert bc[k].shape[0] == n_nodes, f"{k} / pos_node size mismatch"
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # no data rows when not periodic
+            pv = np.loadtxt(main_path + "periodic_vectors", ndmin=2)
+        bc["periodic_vectors"] = pv.reshape(-1, 3)
+        with open(main_path + "periodic_vectors") as f:
+            bc["periodic_translational"] = " translational 1 " in f.readline() + " "
+        if RANK == 0:
+            n_dir = COMM.reduce(bc["dirichlet_mask"].sum(axis=0), op=MPI.SUM, root=0)
+            log.info(
+                "Plugin BCs: %d periodic vector(s)%s, Dirichlet node copies x/y/z = %s",
+                len(bc["periodic_vectors"]),
+                "" if bc["periodic_translational"] else " (non-translational!)",
+                n_dir.tolist(),
+            )
+        else:
+            COMM.reduce(bc["dirichlet_mask"].sum(axis=0), op=MPI.SUM, root=0)
+        return bc
 
     def setup_local_graph(self):
         """
@@ -955,9 +1137,17 @@ class DGNTrainer:
         # Address periodicity
         pos = pos.astype(NP_FLOAT_DTYPE)
         pos_orig = np.copy(pos)
-        pos = pos.astype(NP_FLOAT_DTYPE)
-        pos_orig = np.copy(pos)
-        if self.cfg.transform_x:
+        bc = self.bc_graph
+        use_transforms = bc is None
+        if bc is not None and (
+            self.cfg.transform_x or self.cfg.transform_y or self.cfg.transform_z
+        ):
+            if RANK == 0:
+                log.warning(
+                    "transform_x/y/z are deprecated and ignored: periodicity "
+                    "comes from the nekRS plugin BC files"
+                )
+        if use_transforms and self.cfg.transform_x:
             xmin_loc = np.amin(pos[:, 0])
             xmin_glob = np.zeros_like(xmin_loc)
             COMM.Allreduce(xmin_loc, xmin_glob, op=MPI.MIN)
@@ -967,7 +1157,7 @@ class DGNTrainer:
             L_x = (xmax_glob - xmin_glob) / 2.0
             pos[:, 0] = np.abs((pos[:, 0] % L_x) - L_x / 2)  # piecewise linear
 
-        if self.cfg.transform_y:
+        if use_transforms and self.cfg.transform_y:
             ymin_loc = np.amin(pos[:, 1])
             ymin_glob = np.zeros_like(ymin_loc)
             COMM.Allreduce(ymin_loc, ymin_glob, op=MPI.MIN)
@@ -977,7 +1167,7 @@ class DGNTrainer:
             L_y = (ymax_glob - ymin_glob) / 2.0
             pos[:, 1] = np.abs((pos[:, 1] % L_y) - L_y / 2)  # piecewise linear
 
-        if self.cfg.transform_z:
+        if use_transforms and self.cfg.transform_z:
             zmin_loc = np.amin(pos[:, 2])
             zmin_glob = np.zeros_like(zmin_loc)
             COMM.Allreduce(zmin_loc, zmin_glob, op=MPI.MIN)
@@ -1015,11 +1205,47 @@ class DGNTrainer:
                 cond_node_features, dtype=self.torch_dtype
             ),
         )
-        data_full.edge_index = pyg_utils.remove_self_loops(
-            data_full.edge_index
-        )[0]
-        data_full.edge_index = pyg_utils.coalesce(data_full.edge_index)
-        data_full.edge_index = pyg_utils.to_undirected(data_full.edge_index)
+        if bc is not None:
+            # Displacement tolerance for duplicate-edge consistency checks:
+            # 1e-4 of the longest edge. Periodic meshes do not match exactly
+            # across opposite faces (wirepin: ~1e-6), while a real error is of
+            # the order of an edge or a lattice vector.
+            disp_tol = 1e-4 * max(1e-12, float(np.abs(bc["edge_disp"]).max(initial=0.0)))
+            data_full.disp_tol = disp_tol
+            data_full.edge_index, data_full.edge_disp = gcon.symmetrize_edges_with_disp(
+                data_full.edge_index,
+                torch.tensor(bc["edge_disp"]),
+                data_full.pos.shape[0],
+                tol=disp_tol,
+            )
+            data_full.pos_canonical = torch.tensor(bc["pos_canonical"])
+            data_full.dirichlet_mask = torch.tensor(bc["dirichlet_mask"], dtype=torch.int64)
+            data_full.dirichlet_values = torch.tensor(bc["dirichlet_values"])
+            data_full.boundary_id = torch.tensor(bc["boundary_id"], dtype=torch.int64)
+            if self.cfg.get("dirichlet_bcs", True):
+                n_f = self.cfg.input_node_features
+                if self.cfg.cond_node_features:
+                    # Appended before the reduction, so setup_halo's
+                    # exchange fills the halo rows like any cond feature.
+                    data_full.cond_node_features = torch.cat(
+                        [
+                            data_full.cond_node_features.reshape(data_full.pos.shape[0], -1),
+                            data_full.dirichlet_mask[:, :n_f].to(self.torch_dtype),
+                        ],
+                        dim=1,
+                    )
+                elif RANK == 0:
+                    log.warning(
+                        "dirichlet_bcs: cond_node_features=False, so the "
+                        "Dirichlet mask is not fed to the model (the hard "
+                        "constraint is still applied)"
+                    )
+        else:
+            data_full.edge_index = pyg_utils.remove_self_loops(
+                data_full.edge_index
+            )[0]
+            data_full.edge_index = pyg_utils.coalesce(data_full.edge_index)
+            data_full.edge_index = pyg_utils.to_undirected(data_full.edge_index)
         data_full.local_ids = torch.tensor(range(data_full.pos.shape[0]))
 
         # ~~~~ Get reduced (non-overlapping) graph and indices to go from full to reduced
@@ -1054,7 +1280,28 @@ class DGNTrainer:
             data_full, data_reduced, idx_full2reduced
         )
 
+        # Element-own node coordinates in full (element-major) layout, used
+        # by the model instead of pos[idx_reduced2full]; they differ only
+        # across periodic seams.
+        if bc is not None:
+            data_reduced.pos_elem = data_full.pos.clone()
+            data_reduced.periodic_vectors = torch.tensor(bc["periodic_vectors"])
+
         # Checks on mappings
+        if bc is not None:
+            # Coincident copies agree on their canonical position exactly
+            # (bit-identical by construction in the plugin); physical
+            # positions may differ by a lattice vector across periodic seams.
+            if not (
+                torch.equal(data_full.pos_canonical[idx_full2reduced], data_reduced.pos_canonical)
+                and torch.equal(data_reduced.pos_canonical[idx_reduced2full], data_full.pos_canonical)
+            ):
+                raise AssertionError(
+                    "RANK %d: canonical positions of coincident nodes differ "
+                    "(idx_full2reduced / idx_reduced2full mapping is wrong)" % RANK
+                )
+            return data_reduced, data_full, idx_full2reduced, idx_reduced2full
+
         try:
             assert torch.allclose(
                 data_full.pos[idx_full2reduced], data_reduced.pos
@@ -1245,7 +1492,17 @@ class DGNTrainer:
         # be partition-local: only halo-unique nodes get consistent ids across
         # ranks, interior nodes do not. Positions are stable in nekRS' mesh
         # representation (float64 from the C++ binary file).
-        pos_orig_local = self.data_reduced.pos_orig.to(torch.float64)
+        # With plugin BCs, the key is the canonical position: identical on
+        # every copy of a node, including periodic images on other ranks.
+        if getattr(self.data_reduced, "pos_canonical", None) is not None:
+            # Rounded through the model float dtype like the legacy pos_orig
+            # key, so non-periodic meshes keep the exact same noise stream.
+            pos_orig_local = (
+                self.data_reduced.pos_canonical.to(self.data_reduced.pos_orig.dtype)
+                .to(torch.float64)
+            )
+        else:
+            pos_orig_local = self.data_reduced.pos_orig.to(torch.float64)
         n_dim = pos_orig_local.shape[1]
         pos_orig_full = torch.zeros(
             n_nodes_local + n_nodes_halo, n_dim, dtype=torch.float64
@@ -1274,9 +1531,11 @@ class DGNTrainer:
                 )
                 recv_buf = np.empty((len(recv_idx), n_dim), dtype=np.float64)
                 recv_buffers[nr] = (recv_buf, recv_idx)
-                # Non-blocking sendrecv pair. Tag by (RANK,nr) ordered pair to
-                # disambiguate if multiple exchanges happen later.
-                tag = (min(RANK, nr) << 16) | max(RANK, nr)
+                # Non-blocking sendrecv pair. One message per neighbor pair and
+                # direction, matched by source, so a constant per-exchange tag
+                # suffices. (A rank-pair-encoded tag exceeds MPI_TAG_UB on
+                # Aurora MPICH at >= 12 ranks -> "Invalid tag".)
+                tag = _HALO_POS_TAG
                 req_s = COMM.Isend([send_buf, MPI.DOUBLE], dest=nr, tag=tag)
                 req_r = COMM.Irecv([recv_buf, MPI.DOUBLE], source=nr, tag=tag)
                 send_reqs.append((req_s, send_buf))
@@ -1325,7 +1584,7 @@ class DGNTrainer:
                 )
                 recv_buffers[nr] = (recv_buf, recv_idx)
                 # Different tag from the position exchange to avoid collisions.
-                tag = ((min(RANK, nr) << 16) | max(RANK, nr)) ^ 0x5A5A
+                tag = _HALO_CNF_TAG
                 req_s = COMM.Isend([send_buf, MPI.DOUBLE], dest=nr, tag=tag)
                 req_r = COMM.Irecv([recv_buf, MPI.DOUBLE], source=nr, tag=tag)
                 send_reqs.append((req_s, send_buf))
@@ -1553,15 +1812,23 @@ class DGNTrainer:
             # cond_node_features is already (n_local + n_halo) with halo slots
             # populated by setup_halo's one-shot MPI exchange — no zero-pad here.
 
-        # Populate edge_attrs
-        cart = torch_geometric.transforms.Cartesian(
-            norm=False, max_value=None, cat=False
-        )
-        dist = torch_geometric.transforms.Distance(
-            norm=False, max_value=None, cat=True
-        )
-        data_graph = cart(data_graph)  # adds cartesian/component-wise distance
-        data_graph = dist(data_graph)  # adds euclidean distance
+        # Populate edge_attrs: [dx, dy, dz, |d|] with d = x(src) - x(dst)
+        if getattr(data_graph, "edge_disp", None) is not None:
+            # Physical displacement from the plugin: correct across periodic
+            # seams, same convention as PyG Cartesian (pos[row] - pos[col]).
+            disp = data_graph.edge_disp
+            data_graph.edge_attr = torch.cat(
+                [disp, torch.linalg.norm(disp, dim=1, keepdim=True)], dim=1
+            )
+        else:
+            cart = torch_geometric.transforms.Cartesian(
+                norm=False, max_value=None, cat=False
+            )
+            dist = torch_geometric.transforms.Distance(
+                norm=False, max_value=None, cat=True
+            )
+            data_graph = cart(data_graph)  # adds cartesian/component-wise distance
+            data_graph = dist(data_graph)  # adds euclidean distance
         data_graph = data_graph.to(device_for_loading)
 
         # Normalize edge_attrs by length of the longest edge
@@ -1866,6 +2133,8 @@ class DGNTrainer:
                 )
             if self.cfg.model_name == "graph_transformer":
                 graph.pos = graph.pos.to(self.device)
+                if getattr(graph, "pos_elem", None) is not None:
+                    graph.pos_elem = graph.pos_elem.to(self.device)
                 graph.global_ids = graph.global_ids.to(self.device)
                 graph.pos_min = graph.pos_min.to(self.device)
                 graph.pos_max = graph.pos_max.to(self.device)
@@ -1927,15 +2196,17 @@ class DGNTrainer:
         # node's global id, so physically-coincident nodes on different ranks
         # receive identical noise without any collective and the per-iteration
         # loss matches what a single-rank run would compute.
-        BC_mask = None  # no BCs for now
         field_start = data.x[:, : self.cfg.input_node_features]
+        dbc = self._dirichlet_state()
+        BC_mask = None
+        if dbc is not None:
+            BC_mask = self._dirichlet_rows(dbc["mask"], int(batch_size), field_start.shape[0])
+            self._check_dirichlet_data(dbc, field_start, BC_mask, int(batch_size))
         noise = self._consistent_noise(
             batch_size=int(batch_size),
             n_features=self.cfg.input_node_features,
             salt=0,
         )
-        if BC_mask is not None:
-            noise = noise * (~BC_mask)
         field_r, noise, snr = self.diffusion_process.forward(
             field_start,
             r,
@@ -1943,6 +2214,10 @@ class DGNTrainer:
             dirichlet_mask=BC_mask,
             noise=noise,
         )
+        if BC_mask is not None:
+            # Hard constraint: Dirichlet entries are clean (x_r = x_0) at
+            # every diffusion step, exactly as sample() imposes them.
+            field_r = dirichlet.constrain_noised(field_r, field_start, BC_mask)
         if self.cfg.postprocess and self.iteration % 100 == 0:
             n_local = int(graph.n_nodes_local)
             pos_owned = graph.pos[:n_local].to(torch.float32).numpy()
@@ -2013,6 +2288,7 @@ class DGNTrainer:
                 else None,
                 batch=data.batch,
                 debug_dump=debug_perlayer,
+                pos_elem=getattr(graph, "pos_elem", None),
             )
         else:
             raise ValueError("Unknown model name: %s" % self.cfg.model_name)
@@ -2051,9 +2327,15 @@ class DGNTrainer:
             COMM.Barrier()
 
         if SIZE == 1 or not self.cfg.consistency:
-            mse_term = batch_wise_mean(
-                (model_pred - mse_target) ** 2, data.batch
-            )  # Dimension (batch_size)
+            if BC_mask is None:
+                mse_term = batch_wise_mean(
+                    (model_pred - mse_target) ** 2, data.batch
+                )  # Dimension (batch_size)
+            else:
+                # Mean over non-Dirichlet entries only.
+                mse_term = dirichlet.masked_batch_mean(
+                    (model_pred - mse_target) ** 2, ~BC_mask, data.batch, int(batch_size)
+                )
             loss = mse_term
             if self.cfg.learnable_variance:
                 # Hybrid loss function for diffusion models from the paper
@@ -2118,11 +2400,16 @@ class DGNTrainer:
                 squared_errors_local = squared_errors_local / graph.node_degree[
                     : graph.n_nodes_local
                 ].unsqueeze(-1)
+                if BC_mask is not None:
+                    # Drop Dirichlet entries; normalise by the global count
+                    # of non-Dirichlet entries (graph-static, reduced once).
+                    squared_errors_local = squared_errors_local * dbc["keep"]
+                    normaliser = dbc["n_free"]
+                else:
+                    normaliser = graph.effective_nodes * n_output_features
                 sum_squared_errors_local = squared_errors_local.sum()
                 sum_squared_errors = distnn.all_reduce(sum_squared_errors_local)
-                mse_term[batch_idx] = (
-                    1.0 / (graph.effective_nodes * n_output_features)
-                ) * sum_squared_errors
+                mse_term[batch_idx] = (1.0 / normaliser) * sum_squared_errors
             if self.cfg.verbose and RANK == 0:
                 mse_log = mse_term.detach().cpu().to(torch.float32)
                 log.info(
@@ -2243,6 +2530,10 @@ class DGNTrainer:
                 ].cond_node_features.to(self.device)
             if self.cfg.model_name == "graph_transformer":
                 self.data["graph"].pos = self.data["graph"].pos.to(self.device)
+                if getattr(self.data["graph"], "pos_elem", None) is not None:
+                    self.data["graph"].pos_elem = self.data["graph"].pos_elem.to(
+                        self.device
+                    )
                 self.data["graph"].global_ids = self.data[
                     "graph"
                 ].global_ids.to(self.device)
@@ -2270,6 +2561,7 @@ class DGNTrainer:
             salt=-1,  # distinct from any per-step salt below
             extra_counter=sc,
         )
+        dbc = self._dirichlet_state()
 
         # Dedicated halo-swap buffers sized for field_r (input_node_features
         # wide, vs the mlp_hidden_channels-wide self.buffer_* used inside
@@ -2315,6 +2607,17 @@ class DGNTrainer:
             self.buffer_recv = None
         if self.cfg.timers:
             self.update_timer("bufferInit", self.timer_step, time.time() - tic)
+
+        # Dirichlet BCs: start from the boundary values, and give the halo
+        # slots their owners' (constrained) values before the first step.
+        if dbc is not None:
+            field_r = self._apply_dirichlet(field_r, dbc)
+            if (
+                SIZE > 1
+                and self.cfg.consistency
+                and self.cfg.halo_swap_mode != "none"
+            ):
+                field_r = self.halo_swap(field_r, field_r_buf_send, field_r_buf_recv)
 
         # Prediction (de-noise step by step)
         for step in diff_process.steps[::-1]:
@@ -2362,6 +2665,7 @@ class DGNTrainer:
                     if self.cfg.cond_node_features
                     else None,
                     batch=self.data["graph"].batch,
+                    pos_elem=getattr(self.data["graph"], "pos_elem", None),
                 )
             else:
                 raise ValueError("Unknown model name: %s" % self.cfg.model_name)
@@ -2394,6 +2698,11 @@ class DGNTrainer:
                 )
             else:
                 field_r = model_posterior_mean
+
+            # Dirichlet BCs: hard overwrite at every reverse step (before the
+            # halo sync, so halo copies receive the constrained values).
+            if dbc is not None:
+                field_r = self._apply_dirichlet(field_r, dbc)
 
             # Halo-sync field_r so every rank's tier-3 slot carries its
             # owner's value before the next reverse step. The node decoder is

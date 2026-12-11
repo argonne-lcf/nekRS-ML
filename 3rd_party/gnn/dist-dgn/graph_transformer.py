@@ -220,6 +220,7 @@ class DGTAttentionBlock(nn.Module):
         idx_full2reduced: torch.Tensor,
         neighboring_procs,
         SIZE,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Run attention + intra-rank redistribution + halo swap + inter-rank
         redistribution on a single batch slice, stopping BEFORE the MLP
@@ -238,9 +239,12 @@ class DGTAttentionBlock(nn.Module):
 
         res = x_batch
 
-        # Expand reduced -> full
+        # Expand reduced -> full. Positions come from ``pos_elem`` when given:
+        # each element's own node coordinates, which differ from
+        # pos[idx_reduced2full] across periodic seams (one reduced node stands
+        # for copies that sit a lattice vector apart).
         x_full = x_batch[idx_reduced2full]
-        pos_full = pos[idx_reduced2full]
+        pos_full = pos_elem if pos_elem is not None else pos[idx_reduced2full]
 
         # Reshape so num_elements acts as the batch dim, nodes_per_element as seq len
         x_full = x_full.reshape(
@@ -368,6 +372,7 @@ class DGTAttentionBlock(nn.Module):
         idx_full2reduced: torch.Tensor,
         neighboring_procs,
         SIZE,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Local-only path: pre-MLP attention block + MLP residual. Preserved
         as a single-call entry point for the non-hierarchical processor stack.
@@ -388,6 +393,7 @@ class DGTAttentionBlock(nn.Module):
             idx_full2reduced,
             neighboring_procs,
             SIZE,
+            pos_elem=pos_elem,
         )
         return self._post_mlp(x_new)
 
@@ -409,6 +415,7 @@ class DGTAttentionBlock(nn.Module):
         neighboring_procs,
         SIZE,
         batch: Optional[torch.LongTensor] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if batch is None:
             batch = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
@@ -437,6 +444,7 @@ class DGTAttentionBlock(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
 
         out = torch.empty_like(x)
@@ -458,6 +466,7 @@ class DGTAttentionBlock(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
             out[mask] = x_b_new
         return out
@@ -472,17 +481,27 @@ class DGTAttentionBlock(nn.Module):
         neighboring_procs,
         SIZE,
     ):
-        """Halo swap via send/receive buffers (all_to_all variants)."""
+        """Halo swap via send/receive buffers (all_to_all variants).
+
+        ``buff_send`` / ``buff_recv`` are used only as shape/dtype templates;
+        the exchange goes through fresh per-call tensors. Writing in place into
+        the trainer's persistent buffers attaches autograd history to them, and
+        under activation checkpointing each recomputed region's graph (with its
+        saved activations) stays reachable from those buffers until they are
+        rebound next step: ~5.6 GiB extra peak per rank at ext_cyl k_summary=4.
+        """
         if SIZE > 1:
+            send = [torch.empty_like(b) for b in buff_send]
+            recv = [torch.empty_like(b) for b in buff_recv]
             for i in neighboring_procs:
                 n_send = len(mask_send[i])
-                buff_send[i][:n_send, :] = input_tensor[mask_send[i]]
+                send[i][:n_send, :] = input_tensor[mask_send[i]]
 
-            distnn.all_to_all(buff_recv, buff_send)
+            recv = distnn.all_to_all(recv, send)
 
             for i in neighboring_procs:
                 n_recv = len(mask_recv[i])
-                input_tensor[mask_recv[i]] = buff_recv[i][:n_recv, :]
+                input_tensor[mask_recv[i]] = recv[i][:n_recv, :]
 
         return input_tensor
 
@@ -561,6 +580,7 @@ class DistributedDGT(nn.Module):
                         k_summary=self.k_summary,
                         poly_order=self.poly_order,
                         readout_chunk_size=self.readout_chunk_size,
+                        mixed_precision=self.readout_mixed_precision,
                         activation_checkpointing=self.activation_checkpointing,
                     )
                 )
@@ -573,6 +593,18 @@ class DistributedDGT(nn.Module):
             self.hidden_channels,
             self.output_node_features,
         )
+
+    def set_rope_frame(self, m, offset, scale, periodic_dims: int) -> int:
+        """Install the periodic RoPE frame on every hierarchical layer
+        (global attention). Local element attention keeps raw coordinates:
+        elements are never split by a periodic seam. Returns the number of
+        layers updated."""
+        n = 0
+        for layer in self.processor:
+            if hasattr(layer, "set_rope_frame"):
+                layer.set_rope_frame(m, offset, scale, periodic_dims)
+                n += 1
+        return n
 
     def parse_arch(self, arch: Dict[str, Any]):
         self.arch = arch
@@ -590,6 +622,9 @@ class DistributedDGT(nn.Module):
         self.hierarchical_interleve_freq = arch.get("hierarchical_interleve_freq", 2)
         self.k_summary = arch.get("k_summary", 4)
         self.readout_chunk_size = arch.get("readout_chunk_size", 16)
+        self.readout_mixed_precision = arch.get(
+            "readout_mixed_precision", False
+        )
         self.activation_checkpointing = arch.get(
             "activation_checkpointing", False
         )
@@ -639,6 +674,7 @@ class DistributedDGT(nn.Module):
         cond_node_features: Optional[torch.Tensor] = None,
         batch: Optional[torch.LongTensor] = None,
         debug_dump: Optional[Dict[str, Any]] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         if batch is None:
             batch = torch.zeros(
@@ -692,6 +728,7 @@ class DistributedDGT(nn.Module):
                 neighboring_procs,
                 SIZE,
                 batch=batch,
+                pos_elem=pos_elem,
             )
 
         # ~~~~ Decoder
