@@ -84,6 +84,15 @@ etc.), you can use the following tag:
 ./run.sh -b -t tgv_offline$
 ```
 
+The `DistDGNUnit` test runs the dist-dgn pytest suite
+(`3rd_party/gnn/dist-dgn/tests`) from the installed nekRS tree on one compute node.
+It needs no case data and finishes in a few minutes. It is part of `all`, and you can
+run it on its own with:
+
+```sh
+./run.sh -b -t unit
+```
+
 ### Aurora
 
 We define two partitions for Aurora: `aurora:compute` and `aurora:login`. Below is

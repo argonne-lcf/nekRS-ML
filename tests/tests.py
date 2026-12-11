@@ -1,6 +1,11 @@
 import reframe as rfm
 import reframe.utility.sanity as sn
-from nekrs import NekRSMLOfflineTest, NekRSMLOnlineTest, EnsembleTest
+from nekrs import (
+    NekRSMLOfflineTest,
+    NekRSMLOnlineTest,
+    EnsembleTest,
+    DistDGNUnitTest,
+)
 import os
 
 
@@ -178,3 +183,8 @@ class PeriodicHillEnsemble(EnsembleTest):
             gen_args=["--hillScale", f"0.8,1.2,{self.num_members}"],
         )
         self.tags |= {"periodichill_ensemble"}
+
+
+@rfm.simple_test
+class DistDGNUnit(DistDGNUnitTest):
+    pass
