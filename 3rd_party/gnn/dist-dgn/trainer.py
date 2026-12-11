@@ -32,6 +32,7 @@ from scheduler import ScheduledOptim
 import gnn
 import graph_transformer as gtr
 import graph_connectivity as gcon
+import dirichlet
 from client import OnlineClient
 import create_halo_info_par
 import step_sampler
@@ -576,17 +577,12 @@ class DGNTrainer:
         """Tile a (n_local, F) per-node tensor over a batch laid out as
         batch_size blocks of [n_local owned | halo padding] rows; halo
         padding rows get zeros/False."""
-        per = n_rows // batch_size
-        block = torch.zeros((per, local.shape[1]), dtype=local.dtype, device=local.device)
-        block[: local.shape[0]] = local
-        return block.repeat(batch_size, 1)
+        return dirichlet.tile_rows(local, batch_size, n_rows)
 
     def _apply_dirichlet(self, field: Tensor, dbc: Dict[str, Any]) -> Tensor:
         """Overwrite Dirichlet entries of a single-sample field with the
         normalised boundary values (rows beyond n_local untouched)."""
-        n_local = dbc["mask"].shape[0]
-        head = torch.where(dbc["mask"], dbc["values"].to(field.dtype), field[:n_local])
-        return torch.cat([head, field[n_local:]], dim=0)
+        return dirichlet.apply_dirichlet(field, dbc["mask"], dbc["values"])
 
     def _check_dirichlet_data(
         self, dbc: Dict[str, Any], field_start: Tensor, bc_mask: Tensor, batch_size: int
@@ -2221,7 +2217,7 @@ class DGNTrainer:
         if BC_mask is not None:
             # Hard constraint: Dirichlet entries are clean (x_r = x_0) at
             # every diffusion step, exactly as sample() imposes them.
-            field_r = torch.where(BC_mask, field_start, field_r)
+            field_r = dirichlet.constrain_noised(field_r, field_start, BC_mask)
         if self.cfg.postprocess and self.iteration % 100 == 0:
             n_local = int(graph.n_nodes_local)
             pos_owned = graph.pos[:n_local].to(torch.float32).numpy()
@@ -2337,12 +2333,9 @@ class DGNTrainer:
                 )  # Dimension (batch_size)
             else:
                 # Mean over non-Dirichlet entries only.
-                keep = (~BC_mask).to(model_pred.dtype)
-                num = torch.zeros(int(batch_size), dtype=model_pred.dtype, device=model_pred.device)
-                den = torch.zeros_like(num)
-                num = num.index_add(0, data.batch, (((model_pred - mse_target) ** 2) * keep).sum(dim=1))
-                den = den.index_add(0, data.batch, keep.sum(dim=1))
-                mse_term = num / den.clamp(min=1.0)
+                mse_term = dirichlet.masked_batch_mean(
+                    (model_pred - mse_target) ** 2, ~BC_mask, data.batch, int(batch_size)
+                )
             loss = mse_term
             if self.cfg.learnable_variance:
                 # Hybrid loss function for diffusion models from the paper
