@@ -14,7 +14,7 @@ It is meant to be a sandbox showcasing ways in which ML methods and *in-situ* wo
 
 Some key functionalities of nekRS-ML are:
 
-* Graph neural network (GNN) modeling: 
+* Graph-based data-driven modeling: 
   * [Dist-GNN](./3rd_party/gnn/dist-gnn/) is a scalable and consistent GNN for mesh-modeling of dynamical systems on very large graphs. It relies on tailored neural message passing layers and loss constructions to guarantee arithmetic consistency on domain-decomposed graphs partitioned similarly to a CFD mesh. It can be used to perform both time dependent modeling (e.g., advance the solution field) and time independent modeling (e.g., predict a flow quantity from another). For detailed information on the Dist-GNN model, please see the following [paper](https://ieeexplore.ieee.org/abstract/document/10820662).
   * [Dist-GT](./3rd_party/gnn/dist-gnn/), where GT stands for graph transformer, is a variant of the Dist-GNN model which uses transformer layers instead of traditional message passing layers inside the processor. The model performs element-wise local attention, meaning attention is computed only among the GLL points, considered tokens by the transformer, belonging to the same spectral element. Consistency is still enforced for this model by following each local attention update with a reconciliation step to enforce that nodes on element boundaries corresponding to the same physical location have an identical feature representation. This is done for both co-incident nodes within a rank and across ranks, thus ensuring consistency for partitioned graphs. When using multiple successive transformer layers, the reconciliation step is also responsible for propagating information across elements of the mesh. For detailed information of the Dist-GT model, please see the following [paper](https://ml4physicalsciences.github.io/2025/files/NeurIPS_ML4PS_2025_257.pdf).
   * [SR-GNN](./3rd_party/gnn/sr-gnn/) is a GNN for mesh-based, three-dimensional super-resolution of fluid flows. The SR-GNN model operates on individual elements (and their small neighborhood if set up as such), but not on the full mesh/graph of the domain, thus unlike the Dist-GNN model this one is local in nature. SR-GNN is comprised of coarse- and fine-scale message passing layers for multi-scale modeling. For detailed information on the SR-GNN model, please see the following [paper](https://www.sciencedirect.com/science/article/abs/pii/S0045782525003445).
@@ -30,6 +30,7 @@ Users can find more details on each of the examples in the  README files contain
 
 * [tgv_gnn_offline](./examples/tgv_gnn_offline/): Offline training pipeline to generate data and perform time independent training of the Dist-GNN model.
 * [tgv_gnn_offline_coarse_mesh](./examples/tgv_gnn_offline_coarse_mesh/): Offline training pipeline to generate data and perform time independent training of the Dist-GNN model on a p-coarsened grid relative to the one used by the nekRS simulation.
+* [tgv_gnn_offline_fld](./examples/tgv_gnn_offline_fld/): Offline training pipeline of the Dist-GNN model working purely from standard nekRS .f checkpoint files -- the graph and training data are reconstructed by the [repartition](./3rd_party/gnn/repartition/) package at an arbitrary number of training ranks, independent of the nekRS rank count.
 * [tgv_gnn_offline_traj](./examples/tgv_gnn_offline_traj/): Offline training pipeline to generate data and perform time dependent training of the Dist-GNN model.
 * [tgv_gt_offline_traj](./examples/tgv_gt_offline_traj/): Offline training pipeline to generate data and perform time dependent training of the Dist-GT model.
 * [tuurbChannel_srgnn](./examples/turbChannel_srgnn/): Offline training pipeline to generate data, perform training, and evaluate the model through inference with the SR-GNN model. 
@@ -88,6 +89,12 @@ If instead the SmartRedis client is desired, execute
 
 ```sh
 ENABLE_SMARTREDIS=ON ./BuildMeOnAurora
+```
+
+The build scripts can also take the path to a specific installation of ADIOS2, such as
+
+```sh
+ADIOS2_INSTALL_DIR=/path/to/adios2/lib64/cmake ./BuildMeOnAurora
 ```
 
 If a build script for a specific HPC system is not available, please submit an issue or feel free to contribute a PR (see below for details on both).

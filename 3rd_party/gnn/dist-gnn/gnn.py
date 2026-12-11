@@ -1,14 +1,10 @@
-from __future__ import absolute_import, division, print_function, annotations
-from typing import Optional, Union, Callable, List
+from typing import Optional, Callable, List
 import torch
-from torch import Tensor
-import torch.nn as nn
-import torch.nn.functional as F
-import torch_geometric.nn as tgnn
+from torch import Tensor, LongTensor
 from torch_geometric.nn.conv import MessagePassing
-from torch_geometric.typing import Adj, OptTensor, PairTensor
-import torch.distributed as dist
 import torch.distributed.nn as distnn
+
+from halo_comm import neighbor_exchange
 
 
 class DistributedGNN(torch.nn.Module):
@@ -20,7 +16,7 @@ class DistributedGNN(torch.nn.Module):
         output_node_channels: int,
         n_mlp_hidden_layers: int,
         n_messagePassing_layers: int,
-        halo_swap_mode: Optional[str] = "all_to_all",
+        halo_swap_mode: Optional[str] = "send_recv",
         layer_norm: Optional[bool] = False,
         name: Optional[str] = "gnn",
     ):
@@ -112,160 +108,6 @@ class DistributedGNN(torch.nn.Module):
         # ~~~~ Processor
         for i in range(self.n_messagePassing_layers):
             x, _ = self.processor[i](
-                x,
-                e,
-                edge_index,
-                edge_weight,
-                halo_info,
-                mask_send,
-                mask_recv,
-                buffer_send,
-                buffer_recv,
-                neighboring_procs,
-                SIZE,
-                batch,
-            )
-
-        # ~~~~ Node decoder
-        x = self.node_decoder(x)
-
-        return x
-
-    def reset_parameters(self):
-        self.node_encoder.reset_parameters()
-        self.edge_encoder.reset_parameters()
-        self.node_decoder.reset_parameters()
-        for module in self.processor:
-            module.reset_parameters()
-        return
-
-    def input_dict(self) -> dict:
-        a = {
-            "input_node_channels": self.input_node_channels,
-            "input_edge_channels": self.input_edge_channels,
-            "hidden_channels": self.hidden_channels,
-            "output_node_channels": self.output_node_channels,
-            "n_mlp_hidden_layers": self.n_mlp_hidden_layers,
-            "n_messagePassing_layers": self.n_messagePassing_layers,
-            "halo_swap_mode": self.halo_swap_mode,
-            "name": self.name,
-        }
-        return a
-
-    def get_save_header(self) -> str:
-        a = self.input_dict()
-        header = a["name"]
-
-        for key in a.keys():
-            if key != "name":
-                header += "_" + str(a[key])
-
-        # for item in self.input_dict():
-        return header
-
-
-class DistributedGNN_EdgeSkip(torch.nn.Module):
-    def __init__(
-        self,
-        input_node_channels: int,
-        input_edge_channels: int,
-        hidden_channels: int,
-        output_node_channels: int,
-        n_mlp_hidden_layers: int,
-        n_messagePassing_layers: int,
-        halo_swap_mode: Optional[str] = "all_to_all",
-        name: Optional[str] = "gnn_edgeskip",
-    ):
-        super().__init__()
-
-        self.input_node_channels = input_node_channels
-        self.input_edge_channels = input_edge_channels
-        self.hidden_channels = hidden_channels
-        self.output_node_channels = output_node_channels
-        self.n_mlp_hidden_layers = n_mlp_hidden_layers
-        self.n_messagePassing_layers = n_messagePassing_layers
-        self.halo_swap_mode = halo_swap_mode
-        self.name = name
-
-        # ~~~~ node encoder MLP
-        self.node_encoder = MLP(
-            input_channels=self.input_node_channels,
-            hidden_channels=[self.hidden_channels]
-            * (self.n_mlp_hidden_layers + 1),
-            output_channels=self.hidden_channels,
-            activation_layer=torch.nn.ELU(),
-            norm_layer=torch.nn.LayerNorm(self.hidden_channels),
-        )
-
-        # ~~~~ edge encoder MLP
-        self.edge_encoder = MLP(
-            input_channels=self.input_edge_channels,
-            hidden_channels=[self.hidden_channels]
-            * (self.n_mlp_hidden_layers + 1),
-            output_channels=self.hidden_channels,
-            activation_layer=torch.nn.ELU(),
-            norm_layer=torch.nn.LayerNorm(self.hidden_channels),
-        )
-
-        # ~~~~ node decoder MLP
-        self.node_decoder = MLP(
-            input_channels=self.hidden_channels,
-            hidden_channels=[self.hidden_channels]
-            * (self.n_mlp_hidden_layers + 1),
-            output_channels=self.output_node_channels,
-            activation_layer=torch.nn.ELU(),
-        )
-
-        # ~~~~ Processor
-        self.processor = torch.nn.ModuleList()
-        for i in range(self.n_messagePassing_layers):
-            self.processor.append(
-                DistributedMessagePassingLayer(
-                    channels=self.hidden_channels,
-                    n_mlp_hidden_layers=self.n_mlp_hidden_layers,
-                    halo_swap_mode=self.halo_swap_mode,
-                )
-            )
-
-        self.reset_parameters()
-
-    def forward(
-        self,
-        x: Tensor,
-        edge_index: LongTensor,
-        edge_weight: Tensor,
-        pos: Tensor,
-        halo_info: Tensor,
-        mask_send: list,
-        mask_recv: list,
-        buffer_send: List[Tensor],
-        buffer_recv: List[Tensor],
-        neighboring_procs: Tensor,
-        SIZE: Tensor,
-        batch: Optional[LongTensor] = None,
-    ) -> Tensor:
-        if batch is None:
-            batch = edge_index.new_zeros(x.size(0))
-
-        # ~~~~ Compute edge features
-        x_send = x[edge_index[0, :], :]
-        x_recv = x[edge_index[1, :], :]
-        pos_send = pos[edge_index[0, :], :]
-        pos_recv = pos[edge_index[1, :], :]
-        e_1 = pos_send - pos_recv
-        e_2 = torch.norm(e_1, dim=1, p=2, keepdim=True)
-        e_3 = x_send - x_recv
-        e = torch.cat((e_1, e_2, e_3), dim=1)
-
-        # ~~~~ Node encoder
-        x = self.node_encoder(x)
-
-        # ~~~~ Edge encoder
-        e = self.edge_encoder(e)
-
-        # ~~~~ Processor
-        for i in range(self.n_messagePassing_layers):
-            x, e = self.processor[i](
                 x,
                 e,
                 edge_index,
@@ -495,7 +337,6 @@ class DistributedMessagePassingLayer(torch.nn.Module):
             if (
                 self.halo_swap_mode == "all_to_all"
                 or self.halo_swap_mode == "all_to_all_opt"
-                or self.halo_swap_mode == "all_to_all_opt_intel"
             ):
                 # Fill send buffer
                 for i in neighboring_procs:
@@ -511,39 +352,26 @@ class DistributedMessagePassingLayer(torch.nn.Module):
                     input_tensor[mask_recv[i]] = buff_recv[i][:n_recv, :]
 
             elif self.halo_swap_mode == "send_recv":
-                # Fill send buffer
-                for i in neighboring_procs:
-                    n_send = len(mask_send[i])
-                    buff_send[i][:n_send, :] = input_tensor[mask_send[i]]
+                send_tensors = [
+                    input_tensor[mask_send[i]] for i in neighboring_procs
+                ]
 
-                # Perform sendrecv
-                distnn.send_recv(buff_recv, buff_send, neighboring_procs)
+                # Perform send/recv
+                recv_tensors = neighbor_exchange(
+                    send_tensors, neighboring_procs
+                )
 
-                # send_req = []
-                # for dst in neighboring_procs:
-                #     tmp = dist.isend(buff_send[dst], dst)
-                #     send_req.append(tmp)
-                # recv_req = []
-                # for src in neighboring_procs:
-                #     tmp = dist.irecv(buff_recv[src], src)
-                #     recv_req.append(tmp)
-
-                # for req in send_req:
-                #     req.wait()
-                # for req in recv_req:
-                #     req.wait()
-                # dist.barrier()
-
-                # Fill halo nodes
-                for i in neighboring_procs:
-                    n_recv = len(mask_recv[i])
-                    input_tensor[mask_recv[i]] = buff_recv[i][:n_recv, :]
+                # Scatter the halo rows back
+                for i, recv in zip(neighboring_procs, recv_tensors):
+                    input_tensor = input_tensor.index_copy(
+                        0, mask_recv[i], recv
+                    )
 
             elif self.halo_swap_mode == "none":
                 pass
             else:
                 raise ValueError(
-                    "halo_swap_mode %s not valid. Valid options: all_to_all, all_to_all_opt, all_to_all_opt_intel, send_recv, none"
+                    "halo_swap_mode %s not valid. Valid options: all_to_all, all_to_all_opt, send_recv, none"
                     % (self.halo_swap_mode)
                 )
         return input_tensor

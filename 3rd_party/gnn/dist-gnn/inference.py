@@ -13,25 +13,19 @@ import time
 import math
 from omegaconf import DictConfig, OmegaConf
 
+import torch
+
 try:
-    # import mpi4py
-    # mpi4py.rc.initialize = False
+    import mpi4py.rc
+
+    mpi4py.rc.initialize = False
+    mpi4py.rc.threads = True
+    mpi4py.rc.thread_level = "multiple"
     from mpi4py import MPI
 
     WITH_DDP = True
 except ModuleNotFoundError as e:
     WITH_DDP = False
-    pass
-
-import torch
-
-try:
-    import intel_extension_for_pytorch as ipex
-except ModuleNotFoundError as e:
-    pass
-try:
-    import oneccl_bindings_for_pytorch as ccl
-except ModuleNotFoundError as e:
     pass
 
 # Local imports
@@ -43,6 +37,7 @@ log = logging.getLogger(__name__)
 
 # Get MPI:
 if WITH_DDP:
+    thread_level = MPI.Init_thread(MPI.THREAD_MULTIPLE)
     COMM = MPI.COMM_WORLD
     SIZE = COMM.Get_size()
     RANK = COMM.Get_rank()
@@ -160,7 +155,7 @@ def gather_wrapper(temp: NDArray[np.float32]) -> NDArray[np.float32]:
 
 def inference(cfg: DictConfig) -> None:
     """Perform 'a-priori' inference from a set of loaded input files"""
-    trainer = Trainer(cfg)
+    trainer = Trainer(cfg, COMM)
     trainer.writeGraphStatistics()
 
     if RANK == 0:
@@ -244,12 +239,15 @@ def inference(cfg: DictConfig) -> None:
                     pos_gathered,
                 )
 
+    # Torch distributed cleanup
+    trainer.cleanup()
+
 
 def inference_rollout(
     cfg: DictConfig, client: Optional[OnlineClient] = None
 ) -> None:
     """Perform 'a-posteriori' inference by rolling out in time an initial condition"""
-    trainer = Trainer(cfg, client=client)
+    trainer = Trainer(cfg, COMM, client=client)
     trainer.writeGraphStatistics()
 
     dataloader = trainer.data["train"]["loader"]
@@ -278,8 +276,8 @@ def inference_rollout(
             if RANK == 0:
                 summary = " ".join([
                     f"[STEP {trainer.iteration}]",
-                    f"t_step={t_step:.4g}sec",
-                    f"throughput={n_nodes_local / t_step / 1.0e6:.4g}nodes/sec",
+                    f"t_step={t_step:.3f}sec",
+                    f"throughput={n_nodes_local / t_step / 1.0e6:.3f}Mnodes/sec",
                 ])
                 log.info(summary)
 
@@ -309,14 +307,28 @@ def inference_rollout(
                 os.makedirs(save_path)
             np.save(save_path + f"/x_{trainer.iteration}", x_gathered)
             np.save(save_path + f"/pos_{trainer.iteration}", pos_gathered)
+    elif cfg.client.backend == "adios":
+        # Only the locally-unique nodes are returned, tagged with their
+        # global ids: their union over ranks covers the mesh exactly once
+        # whatever the ML rank count, which the bare per-rank array cannot
+        # express once that count is decoupled from nekRS's.
+        client.put_array(
+            f"gnn_checkpoint",
+            x[:n_nodes_local].to(torch.float32).numpy(),
+            global_ids=graph.global_ids[:n_nodes_local].cpu().numpy(),
+        )
     else:
         client.put_array(
-            f"checkpt_u_rank_{RANK}_size_{SIZE}", x.to(torch.float32).numpy()
+            f"gnn_checkpoint_rank_{RANK}_size_{SIZE}",
+            x.to(torch.float32).numpy(),
         )
+
+    # Torch distributed cleanup
+    trainer.cleanup()
 
     # Print performance stats
     global_stats = utils.collect_stats(
-        n_nodes_local, local_time, local_throughput
+        COMM, n_nodes_local, local_time, local_throughput
     )
     if RANK == 0:
         log.info("Performance metrics:")
@@ -324,19 +336,19 @@ def inference_rollout(
         log.info(f"\tTotal number of iterations: {trainer.iteration - 1}")
         min_val, max_val, avg_val = utils.min_max_avg(global_stats["time"])
         log.info(
-            f"\tStep time [sec]: min={min_val:.4g}, max={max_val:.4g}, mean={avg_val:.4g}"
+            f"\tStep time [sec]: min={min_val:.3f}, max={max_val:.3f}, mean={avg_val:.3f}"
         )
         min_val, max_val, avg_val = utils.min_max_avg(
             global_stats["throughput"]
         )
         log.info(
-            f"\tStep throughput [million nodes / sec]: min={min_val:.4g}, max={max_val:.4g}, mean={avg_val:.4g}"
+            f"\tStep throughput [million nodes / sec]: min={min_val:.3f}, max={max_val:.3f}, mean={avg_val:.3f}"
         )
         min_val, max_val, avg_val = utils.min_max_avg(
             global_stats["glob_throughput"]
         )
         log.info(
-            f"\tParallel throughput [million nodes / sec]: min={min_val:.4g}, max={max_val:.4g}, mean={avg_val:.4g}"
+            f"\tParallel throughput [million nodes / sec]: min={min_val:.3f}, max={max_val:.3f}, mean={avg_val:.3f}"
         )
 
     # Print FOM
@@ -350,13 +362,13 @@ def inference_rollout(
         log.info("FOM:")
         min_val, max_val, avg_val = utils.min_max_avg(fom_gather)
         log.info(
-            f"\tFOM_inference [million graph nodes x inference steps / inference time]: min={min_val:.4g}, max={max_val:.4g}, mean={avg_val:.4g}"
+            f"\tFOM_inference [million graph nodes x inference steps / inference time]: {max_val:.3f}"
         )
 
 
 @hydra.main(version_base=None, config_path="./conf", config_name="config")
 def main(cfg: DictConfig) -> None:
-    if cfg.verbose:
+    if cfg.verbose and SIZE < 100:
         log.info(
             f"Hello from rank {RANK}/{SIZE}, local rank {LOCAL_RANK}, on node {HOST_NAME} and device {DEVICE}:{DEVICE_ID + cfg.device_skip} out of {N_DEVICES}."
         )
@@ -376,7 +388,6 @@ def main(cfg: DictConfig) -> None:
             print("Initialized Online Client!\n", flush=True)
         inference_rollout(cfg, client)
 
-    utils.cleanup()
     if RANK == 0:
         log.info("Exiting ...")
 

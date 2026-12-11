@@ -32,9 +32,6 @@ trajGen_t::trajGen_t(gnn_t *graph_, int dt_factor_, int skip_, dfloat time_init_
     irank = "_rank_" + std::to_string(rank);
     nranks = "_size_" + std::to_string(size);
 
-    // allocate memory 
-    //dlong N = mesh->Nelements * mesh->Np; // total number of nodes
-
     if (verbose) printf("\n[RANK %d] -- Finished instantiating trajGen_t object\n", rank);
     if (verbose) printf("[RANK %d] -- The number of elements is %d \n", rank, mesh->Nelements);
 }
@@ -186,7 +183,31 @@ void trajGen_t::trajGenWriteDB(nrs_t *nrs,
 }
 #endif
 
-void trajGen_t::trajGenWriteADIOS(nrs_t *nrs,
+// Translate the field_name vocabulary shared by all four trajGenWrite*
+// overloads into the named device fields gnn_t::writeToFileBP consumes. The
+// names given here ("u", "p") become the ADIOS variable names in the file, and
+// match the u_step_*.bin / p_step_*.bin stems trajGenWrite() writes.
+std::vector<bpField_t> trajGen_t::trajFields(nrs_t *nrs, const std::string& field_name)
+{
+    std::vector<bpField_t> fields;
+    if (field_name == "velocity" || field_name == "all") {
+        fields.push_back({"u", nrs->o_U, mesh->dim});
+    }
+    if (field_name == "pressure" || field_name == "all") {
+        fields.push_back({"p", nrs->o_P, 1});
+    }
+    if (fields.empty()) {
+        if (rank == 0) {
+            printf("[RANK %d] -- Error: unrecognized field_name '%s'; "
+                   "expected velocity, pressure or all\n", rank, field_name.c_str());
+        }
+        fflush(stdout);
+        MPI_Abort(platform->comm.mpiComm, 1);
+    }
+    return fields;
+}
+
+void trajGen_t::trajGenWriteSST(nrs_t *nrs,
     adios_client_t* client, 
     dfloat time, 
     int tstep, 
@@ -194,8 +215,19 @@ void trajGen_t::trajGenWriteADIOS(nrs_t *nrs,
 {
     MPI_Comm &comm = platform->comm.mpiComm;
 #if defined(NEKRS_ENABLE_ADIOS)
+    // The SST path only defines in_u/out_u, so it can carry velocity alone.
+    // Reject the rest of the shared vocabulary loudly
+    if (field_name != "velocity") {
+        if (rank == 0) {
+            printf("[RANK %d] -- Error: trajGenWriteSST supports field_name "
+                   "velocity only, got '%s'\n", rank, field_name.c_str());
+        }
+        fflush(stdout);
+        MPI_Abort(comm, 1);
+    }
+
     dlong num_dim = mesh->dim;
-    dlong field_offset = graph->fieldOffset;
+    hlong field_offset = graph->fieldOffset;
     bool store_inputs = false;
     bool send_data = false;
 
@@ -220,22 +252,6 @@ void trajGen_t::trajGenWriteADIOS(nrs_t *nrs,
         previous_U = new dfloat[num_dim * field_offset]();
         U = new dfloat[num_dim * field_offset]();
 
-#if defined(NEKRS_ENABLE_ADIOS)
-        // Get global size of data
-        hlong global = field_offset;
-        MPI_Allreduce(MPI_IN_PLACE, &global, 1, MPI_HLONG, MPI_SUM, comm);
-        client->_field_offset = field_offset;
-        client->_global_field_offset = global;
-
-        // Gather size of data
-        int* gathered = new int[size];
-        hlong offset = 0;
-        MPI_Allgather(&field_offset, 1, MPI_INT, gathered, 1, MPI_INT, MPI_COMM_WORLD);
-        for (int i=0; i<rank; i++) {
-            offset += gathered[i];
-        }
-        client->_offset_field_offset = offset;
-
         // Define ADIOS variables
         client->uIn = client->_stream_io.DefineVariable<dfloat>("in_u", 
                                                         {client->_global_field_offset * client->_num_dim}, // global dim
@@ -248,15 +264,13 @@ void trajGen_t::trajGenWriteADIOS(nrs_t *nrs,
 
         // Open the stream for transfering the solution data
         client->openStream();
-#endif
     }
 
     if (send_data) {
         if (field_name == "velocity") {
-            graph->interpolateField(nrs, nrs->o_U, U, graph->mesh->dim);
+            graph->interpolateField(nrs, nrs->o_U, U, num_dim);
         }
 
-#if defined(NEKRS_ENABLE_ADIOS)
         if (rank == 0) {
             printf("[TRAJ WRITE ADIOS] -- Writing data at tstep %d and physical time %g \n", tstep, time);
         }
@@ -272,14 +286,42 @@ void trajGen_t::trajGenWriteADIOS(nrs_t *nrs,
         if (rank == 0) {
             printf("[TRAJ WRITE ADIOS] -- Done writing data\n");
         }
-#else
-        trajGenWrite(time, tstep, field_name);
-#endif
     }
 
     if (store_inputs) {
-        graph->interpolateField(nrs, nrs->o_U, previous_U, graph->mesh->dim);
+        graph->interpolateField(nrs, nrs->o_U, previous_U, num_dim);
     }
+#else
+    if (rank == 0) printf("[RANK %d] -- Error: Adios is not enabled!\n", rank);
+    fflush(stdout);
+    MPI_Abort(comm, 1);
+#endif
+}
+
+void trajGen_t::trajGenWriteBP(nrs_t *nrs,
+    adios_client_t* client,
+    dfloat time,
+    int tstep,
+    const std::string& field_name)
+{
+    MPI_Comm &comm = platform->comm.mpiComm;
+#if defined(NEKRS_ENABLE_ADIOS)
+    // Emit on the same cadence as the POSIX trajGenWrite() so the step sequence
+    // is uniformly spaced and consecutive steps are a valid (input, output)
+    // pair. Unlike trajGenWriteSST, no (in_u, out_u) staging is needed: the
+    // file keeps every step, so the reader pairs consecutive ones itself.
+    if (skip != 0) {
+        if (rank == 0) {
+            printf("[RANK %d] -- Error: trajGenWriteBP does not support skip != 0\n", rank);
+        }
+        fflush(stdout);
+        MPI_Abort(comm, 1);
+    }
+    const std::vector<bpField_t> fields = trajFields(nrs, field_name);
+
+    if (tstep % dt_factor != 0) return;
+
+    graph->writeToFileBP(nrs, client, fields, time, tstep);
 #else
     if (rank == 0) printf("[RANK %d] -- Error: Adios is not enabled!\n", rank);
     fflush(stdout);
