@@ -6,6 +6,45 @@ from typing import List, Tuple
 Tensor = torch.Tensor
 
 
+# Node-wise boundary-condition attributes written by the nekRS gnn plugin.
+# They are carried from the full to the reduced graph by plain indexing.
+BC_NODE_KEYS = ("pos_canonical", "dirichlet_mask", "dirichlet_values", "boundary_id")
+
+
+def symmetrize_edges_with_disp(
+    edge_index: Tensor,
+    disp: Tensor,
+    num_nodes: int,
+    tol: float = 0.0,
+    remove_loops: bool = True,
+) -> Tuple[Tensor, Tensor]:
+    """Remove self loops, coalesce and make undirected while keeping a
+    per-edge displacement attribute ``disp`` = x(src) - x(dst) consistent.
+
+    The reversed copy of an edge carries ``-disp``. Duplicates are merged by
+    taking the per-component max; ``tol`` > 0 checks that merged duplicates
+    agreed (they must: every copy of an edge joins the same two physical
+    points). Equivalent to remove_self_loops + coalesce + to_undirected on
+    the indices (``remove_loops=False`` skips the self-loop removal, matching
+    the reduced-graph path, which never removed them).
+    """
+    if remove_loops:
+        edge_index, disp = utils.remove_self_loops(edge_index, disp)
+    ei = torch.cat([edge_index, edge_index.flip(0)], dim=1)
+    da = torch.cat([disp, -disp], dim=0)
+    ei_max, d_max = utils.coalesce(ei, da, num_nodes=num_nodes, reduce="max")
+    if tol > 0:
+        _, d_min = utils.coalesce(ei, da, num_nodes=num_nodes, reduce="min")
+        spread = (d_max - d_min).abs().max().item() if d_max.numel() else 0.0
+        if spread > tol:
+            raise RuntimeError(
+                f"symmetrize_edges_with_disp: duplicate edges disagree on "
+                f"displacement by {spread:.3e} (> {tol:.3e}); the plugin "
+                "edge_disp is inconsistent"
+            )
+    return ei_max, d_max
+
+
 def get_reduced_graph(data_full: Data) -> Tuple[Data, Tensor]:
     """
     This function takes as input the GLL-based overlapping graph, and eliminates
@@ -31,8 +70,16 @@ def get_reduced_graph(data_full: Data) -> Tuple[Data, Tensor]:
     mask = (row >= 0) & (col >= 0)
     row, col = row[mask], col[mask]
     edge_index_reduced = torch.stack([row, col], dim=0)
-    edge_index_reduced = utils.coalesce(edge_index_reduced)
-    edge_index_reduced = utils.to_undirected(edge_index_reduced)
+    edge_disp_reduced = None
+    if getattr(data_full, "edge_disp", None) is not None:
+        # Physical displacement survives the merge of coincident copies.
+        edge_index_reduced, edge_disp_reduced = symmetrize_edges_with_disp(
+            edge_index_reduced, data_full.edge_disp[mask], perm.size(0),
+            tol=getattr(data_full, "disp_tol", 0.0), remove_loops=False,
+        )
+    else:
+        edge_index_reduced = utils.coalesce(edge_index_reduced)
+        edge_index_reduced = utils.to_undirected(edge_index_reduced)
     # ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
     pos_reduced = data_full.pos[idx_keep]
@@ -60,6 +107,13 @@ def get_reduced_graph(data_full: Data) -> Tuple[Data, Tensor]:
 
     if len(data_full.cond_node_features) > 0:
         data_reduced.cond_node_features = data_full.cond_node_features[idx_keep]
+
+    if edge_disp_reduced is not None:
+        data_reduced.edge_disp = edge_disp_reduced
+    for key in BC_NODE_KEYS:
+        val = getattr(data_full, key, None)
+        if val is not None:
+            data_reduced[key] = val[idx_keep]
 
     return data_reduced, idx_keep
 

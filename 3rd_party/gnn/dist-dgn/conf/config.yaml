@@ -60,7 +60,22 @@ cond_node_features: False
 consistency: True
 halo_swap_mode : all_to_all_opt
 
-# transform directions (enforces periodicity in graph)
+# Boundary conditions from the nekRS gnn plugin (periodic shifts, per-edge
+# physical displacements, canonical positions, velocity Dirichlet mask/values).
+#   auto  -> use them when the BC files exist in gnn_outputs_path
+#   true  -> require them;  false -> ignore them (legacy behaviour)
+plugin_bcs: auto
+
+# Velocity Dirichlet BCs (only active when plugin BC files are loaded).
+# Hard constraint: training sets x_r = x_0 at Dirichlet entries and drops
+# them from the loss; sampling overwrites them with the plugin's
+# dirichlet_values at every reverse diffusion step. The per-component
+# Dirichlet mask is also appended to the conditional node features (when
+# cond_node_features=True) so the model knows which inputs are clean.
+dirichlet_bcs: true
+
+# DEPRECATED: transform directions (old post-hoc periodicity hack). Ignored
+# when plugin BCs are in use, which handle arbitrary periodic lattices.
 transform_x: false
 transform_y: false
 transform_z: false

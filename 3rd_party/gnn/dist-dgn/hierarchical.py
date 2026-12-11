@@ -71,6 +71,9 @@ class PerceiverPool(nn.Module):
         use_bias: bool = False,
     ):
         super().__init__()
+        # >0: first coords are fractional lattice coords (periodic RoPE),
+        # set by HierarchicalLayer.set_rope_frame.
+        self.rope_periodic_dims = 0
         assert hidden_channels % num_heads == 0
         self.hidden_channels = hidden_channels
         self.num_heads = num_heads
@@ -131,8 +134,8 @@ class PerceiverPool(nn.Module):
         kk = _split_heads(self.k_proj(kv_in), self.num_heads)
         v = _split_heads(self.v_proj(kv_in), self.num_heads)
 
-        q = apply_rope(q, latent_pos)
-        kk = apply_rope(kk, node_pos_norm)
+        q = apply_rope(q, latent_pos, periodic_dims=self.rope_periodic_dims)
+        kk = apply_rope(kk, node_pos_norm, periodic_dims=self.rope_periodic_dims)
 
         out = sdpa(q, kk, v)
         out = _merge_heads(out)
@@ -185,6 +188,9 @@ class SummaryReadout(nn.Module):
         mixed_precision: bool = False,
     ):
         super().__init__()
+        # >0: first coords are fractional lattice coords (periodic RoPE),
+        # set by HierarchicalLayer.set_rope_frame.
+        self.rope_periodic_dims = 0
         assert hidden_channels % num_heads == 0
         assert query_chunk_size >= 1
         self.hidden_channels = hidden_channels
@@ -254,7 +260,7 @@ class SummaryReadout(nn.Module):
         q = self.q_proj(q_in)                            # (ne_local, np, C)
         q = q.reshape(ne_local, np_per, h, c_per_head).permute(0, 2, 1, 3)
         # q: (ne_local, h, np_per, c_per_head)
-        q = apply_rope(q, node_pos_norm)
+        q = apply_rope(q, node_pos_norm, periodic_dims=self.rope_periodic_dims)
 
         # Shared keys/values; placeholder element dim of 1 for SDPA + apply_rope.
         kk = self.k_proj(kv_in).reshape(n_kv, h, c_per_head).permute(1, 0, 2).unsqueeze(0)
@@ -263,7 +269,7 @@ class SummaryReadout(nn.Module):
         k_pos = (
             summary_centroids.unsqueeze(1).expand(ne_total, k, dim).reshape(n_kv, dim)
         )
-        kk = apply_rope(kk, k_pos.unsqueeze(0))
+        kk = apply_rope(kk, k_pos.unsqueeze(0), periodic_dims=self.rope_periodic_dims)
 
         # Boolean key-padding mask: True = attend, False = mask out. Built
         # once and broadcast across (chunk, h, np_per) on every SDPA call.
@@ -351,14 +357,14 @@ class SummaryReadout(nn.Module):
         # carried per-element, so the rotation is unchanged.
         q = self.q_proj(q_in)
         q = q.reshape(1, nq, h, c_per_head).permute(0, 2, 1, 3)
-        q = apply_rope(q, node_pos_norm.reshape(1, nq, dim))
+        q = apply_rope(q, node_pos_norm.reshape(1, nq, dim), periodic_dims=self.rope_periodic_dims)
 
         kk = self.k_proj(kv_in).reshape(n_kv, h, c_per_head).permute(1, 0, 2).unsqueeze(0)
         v = self.v_proj(kv_in).reshape(n_kv, h, c_per_head).permute(1, 0, 2).unsqueeze(0)
         k_pos = (
             summary_centroids.unsqueeze(1).expand(ne_total, k, dim).reshape(n_kv, dim)
         )
-        kk = apply_rope(kk, k_pos.unsqueeze(0))
+        kk = apply_rope(kk, k_pos.unsqueeze(0), periodic_dims=self.rope_periodic_dims)
 
         # Drop padded tokens rather than masking them (see docstring #2).
         # Fall back to a mask only if the caller gave no index AND padding
@@ -499,6 +505,37 @@ class HierarchicalLayer(nn.Module):
         self._static_cache = None
         self._static_cache_key = None
 
+        # Periodic RoPE frame for the global path (see set_rope_frame).
+        # Non-persistent: graph-static, rebuilt from the mesh at setup, so
+        # checkpoints are unaffected.
+        self.rope_periodic_dims = 0
+        self.register_buffer("rope_M", None, persistent=False)
+        self.register_buffer("rope_offset", None, persistent=False)
+        self.register_buffer("rope_scale", None, persistent=False)
+
+    def set_rope_frame(
+        self,
+        m: torch.Tensor,
+        offset: torch.Tensor,
+        scale: torch.Tensor,
+        periodic_dims: int,
+    ) -> None:
+        """Use periodic RoPE in the global path (pool + readout).
+
+        Positions are mapped to r = (m x - offset) / scale, whose first
+        ``periodic_dims`` components are fractional lattice coordinates
+        (attn_utils.periodic_rope_frame). Must be called before the first
+        forward (the graph-static cache is built from it).
+        """
+        if self._static_cache is not None:
+            raise RuntimeError("set_rope_frame must be called before the first forward")
+        self.rope_M = m.clone()
+        self.rope_offset = offset.clone()
+        self.rope_scale = scale.clone()
+        self.rope_periodic_dims = int(periodic_dims)
+        self.pool.rope_periodic_dims = int(periodic_dims)
+        self.readout.rope_periodic_dims = int(periodic_dims)
+
     def _get_global_static(
         self,
         pos: torch.Tensor,
@@ -506,6 +543,7 @@ class HierarchicalLayer(nn.Module):
         pos_max: torch.Tensor,
         idx_reduced2full: torch.Tensor,
         SIZE: int,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         """Return the cached graph-static dict, recomputing on first call or
         if the input tensors changed identity (multi-mesh guard).
@@ -528,6 +566,7 @@ class HierarchicalLayer(nn.Module):
             pos_max.data_ptr(),
             idx_reduced2full.data_ptr(),
             int(SIZE),
+            pos_elem.data_ptr() if pos_elem is not None else 0,
         )
         if self._static_cache is not None:
             if self._static_cache_key != key:
@@ -547,7 +586,7 @@ class HierarchicalLayer(nn.Module):
             return self._static_cache
 
         self._static_cache = self._compute_global_static(
-            pos, pos_min, pos_max, idx_reduced2full, SIZE
+            pos, pos_min, pos_max, idx_reduced2full, SIZE, pos_elem
         )
         self._static_cache_key = key
         return self._static_cache
@@ -559,6 +598,7 @@ class HierarchicalLayer(nn.Module):
         pos_max: torch.Tensor,
         idx_reduced2full: torch.Tensor,
         SIZE: int,
+        pos_elem: Optional[torch.Tensor] = None,
     ):
         """Compute the graph-static dict from scratch. Called once per mesh
         (lazily, on the first forward) by :meth:`_get_global_static`; do not
@@ -578,11 +618,25 @@ class HierarchicalLayer(nn.Module):
         ne_local = n_full // nodes_per_element
         dim = pos.shape[-1]
 
-        pos_full = pos[idx_reduced2full]
+        # Element-own coordinates (see GraphTransformer.forward ``pos_elem``):
+        # keeps elements compact across periodic seams.
+        pos_full = pos_elem if pos_elem is not None else pos[idx_reduced2full]
         pos_per_elem = pos_full.reshape(ne_local, nodes_per_element, dim)
-        denom = (pos_max - pos_min).clamp(min=1e-12)
-        node_pos_norm = (pos_per_elem - pos_min) / denom
-        centroids_norm = (pos_per_elem.mean(dim=1) - pos_min) / denom
+        if self.rope_periodic_dims > 0:
+            # Periodic RoPE coordinates. Centroids come from the element's own
+            # (compact) node coordinates, then go through the same affine map.
+            def to_frame(x: torch.Tensor) -> torch.Tensor:
+                m = self.rope_M.to(device=device, dtype=torch.float64)
+                off = self.rope_offset.to(device=device, dtype=torch.float64)
+                sc = self.rope_scale.to(device=device, dtype=torch.float64)
+                return ((x.to(torch.float64) @ m.T - off) / sc).to(pos.dtype)
+
+            node_pos_norm = to_frame(pos_per_elem)
+            centroids_norm = to_frame(pos_per_elem.to(torch.float64).mean(dim=1))
+        else:
+            denom = (pos_max - pos_min).clamp(min=1e-12)
+            node_pos_norm = (pos_per_elem - pos_min) / denom
+            centroids_norm = (pos_per_elem.mean(dim=1) - pos_min) / denom
 
         # Int-count gather (non-autograd; int tensor).
         if SIZE > 1 and dist.is_initialized():
@@ -740,6 +794,7 @@ class HierarchicalLayer(nn.Module):
         neighboring_procs,
         SIZE,
         batch: Optional[torch.LongTensor] = None,
+        pos_elem: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         if batch is None:
             batch = torch.zeros(x.size(0), device=x.device, dtype=torch.long)
@@ -755,7 +810,7 @@ class HierarchicalLayer(nn.Module):
         # see _get_global_static for the cache semantics and the multi-mesh
         # guard that fires if the input tensors ever change identity.
         static = self._get_global_static(
-            pos, pos_min, pos_max, idx_reduced2full, SIZE
+            pos, pos_min, pos_max, idx_reduced2full, SIZE, pos_elem
         )
 
         def per_batch(x_b: torch.Tensor) -> torch.Tensor:
@@ -774,6 +829,7 @@ class HierarchicalLayer(nn.Module):
                 idx_full2reduced,
                 neighboring_procs,
                 SIZE,
+                pos_elem=pos_elem,
             )
             delta = self._global_summary_for_batch(
                 x_post_attn,
