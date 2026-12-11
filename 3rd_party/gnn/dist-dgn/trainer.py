@@ -199,6 +199,7 @@ class DGNTrainer:
                 "Built model with %i trainable parameters"
                 % (self.count_weights(self.model))
             )
+        self.setup_periodic_rope()
         self.model.to(self.device)
         self.model.to(self.torch_dtype)
         if RANK == 0:
@@ -367,6 +368,38 @@ class DGNTrainer:
             }
             torch.save(save_dict, self.model_path)
         COMM.Barrier()
+
+    def setup_periodic_rope(self) -> None:
+        """Periodic RoPE for the global attention path, from the lattice of
+        periodic shifts reported by the nekRS plugin. No-op without plugin
+        BCs, without periodicity, or for non-hierarchical models."""
+        from attn_utils import periodic_lattice_basis, periodic_rope_frame
+
+        bc = getattr(self, "bc_graph", None)
+        if (
+            bc is None
+            or len(bc["periodic_vectors"]) == 0
+            or self.cfg.model_name != "graph_transformer"
+            or not hasattr(self.model, "set_rope_frame")
+        ):
+            return
+        if not bc["periodic_translational"]:
+            if RANK == 0:
+                log.warning(
+                    "Plugin reports non-translational periodicity: global "
+                    "attention falls back to non-periodic RoPE"
+                )
+            return
+        basis = periodic_lattice_basis(torch.tensor(bc["periodic_vectors"]))
+        graph = self.data["graph"]
+        m, offset, scale = periodic_rope_frame(basis, graph.pos_min, graph.pos_max)
+        n_layers = self.model.set_rope_frame(m, offset, scale, basis.shape[0])
+        if RANK == 0:
+            log.info(
+                "Periodic RoPE (global attention, %d layers): lattice basis %s",
+                n_layers,
+                [[round(float(c), 6) for c in row] for row in basis],
+            )
 
     def build_model(self) -> nn.Module:
         if RANK == 0:

@@ -594,6 +594,18 @@ class DistributedDGT(nn.Module):
             self.output_node_features,
         )
 
+    def set_rope_frame(self, m, offset, scale, periodic_dims: int) -> int:
+        """Install the periodic RoPE frame on every hierarchical layer
+        (global attention). Local element attention keeps raw coordinates:
+        elements are never split by a periodic seam. Returns the number of
+        layers updated."""
+        n = 0
+        for layer in self.processor:
+            if hasattr(layer, "set_rope_frame"):
+                layer.set_rope_frame(m, offset, scale, periodic_dims)
+                n += 1
+        return n
+
     def parse_arch(self, arch: Dict[str, Any]):
         self.arch = arch
         self.input_node_features = arch["input_node_features"]
