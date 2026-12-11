@@ -235,6 +235,17 @@ void gnn_t::gnnWrite()
     writeToFileBinary(writePath + "/edge_index" + irank + nranks + ".bin", edge_index, num_edges, 2);
     writeToFileBinary(writePath + "/node_element_ids" + irank + nranks + ".bin", node_element_ids, N, 1);
 
+    // Global (0-based, int64) element id of each rank-local element, used to write
+    // model outputs back as partition-independent Nek5000 field files.
+    {
+        std::vector<int64_t> global_element_ids(mesh->Nelements);
+        for (dlong e = 0; e < mesh->Nelements; e++) {
+            global_element_ids[e] = static_cast<int64_t>(nek::localElementIdToGlobal(e));
+        }
+        writeToFileBinary(writePath + "/global_element_ids" + irank + nranks + ".bin",
+                          global_element_ids.data(), mesh->Nelements, 1);
+    }
+
     // Boundary-condition structure (new files only; existing outputs unchanged)
     writeToFileBinary(writePath + "/periodic_shift" + irank + nranks + ".bin", periodic_shift, N, 3);
     writeToFileBinary(writePath + "/pos_canonical" + irank + nranks + ".bin", pos_canonical, N, 3);

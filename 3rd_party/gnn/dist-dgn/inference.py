@@ -27,6 +27,7 @@ import utils
 from trainer import DGNTrainer
 from client import OnlineClient
 import postprocess
+import nek_io
 
 log = logging.getLogger(__name__)
 
@@ -272,6 +273,17 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
                 .item()
             )
 
+    # Nek5000 field output
+    nek_writer = None
+    if cfg.get("nek_output", False):
+        nek_writer = nek_io.NekSampleWriter(
+            COMM,
+            cfg.gnn_outputs_path,
+            trainer.idx_reduced2full.cpu().numpy(),
+            n_nodes_local,
+            precision=int(cfg.nek_output_precision),
+        )
+
     # Sampling loop
     local_time = []
     local_throughput = []
@@ -304,6 +316,17 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
                     f"MSE={mse:.6e}  R^2={r2:.6f}"
                 )
 
+        # Write the sample as a Nek5000 field file
+        if nek_writer is not None:
+            fname = nek_io.nek_field_filename(
+                cfg.nek_output_path, cfg.nek_output_prefix, i + 1
+            )
+            # time = sample index so ParaView shows the samples as distinct
+            # steps; restart with startFrom = "<file>"+U+time=0
+            nek_writer.write(fname, pred, time=float(i + 1), step=i + 1)
+            if RANK == 0:
+                log.info(f"Wrote Nek5000 field file {fname}")
+
         # Postprocess the data
         if cfg.postprocess:
             pos_np = pos.to(torch.float32).numpy()
@@ -315,6 +338,12 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
                     val_snapshots[best_idx],
                     f"val_best_match_{i}.png",
                 )
+
+    # ParaView/VisIt metafile listing all samples as time steps
+    if nek_writer is not None and RANK == 0 and cfg.num_gen_samples > 0:
+        meta = os.path.join(cfg.nek_output_path, f"{cfg.nek_output_prefix}.nek5000")
+        nek_io.write_nek5000_metafile(meta, cfg.nek_output_prefix, cfg.num_gen_samples)
+        log.info(f"Wrote {meta} ({cfg.num_gen_samples} samples)")
 
 
 @hydra.main(version_base=None, config_path="./conf", config_name="config")

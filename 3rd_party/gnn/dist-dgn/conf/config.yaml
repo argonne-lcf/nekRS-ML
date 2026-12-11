@@ -97,6 +97,18 @@ online: False
 validate: False
 validation_data_path: ${gnn_outputs_path}
 
+# Inference-time Nek5000 field output (.f files for ParaView and nekRS restart)
+# Samples are written as <nek_output_path>/<nek_output_prefix>0.f%05d plus a
+# <nek_output_prefix>.nek5000 metafile. Needs global_element_ids_* in
+# gnn_outputs_path (written by the gnn plugin). Sample k is stored with time k
+# so ParaView shows the samples as separate steps. Restart nekRS from a sample
+# with: startFrom = "dgn0.f00001"+U+time=0
+# (+U reads velocity only and keeps the nekRS mesh; +time=0 resets the clock)
+nek_output: False
+nek_output_path: ${work_dir}/nek_samples
+nek_output_prefix: dgn
+nek_output_precision: 32 # 32 or 64
+
 hydra:
   job:
     chdir: false
