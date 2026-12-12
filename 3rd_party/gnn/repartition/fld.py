@@ -10,6 +10,10 @@ ic.f parse_std_hdr / mfi_getv):
   S..): per element, components interleaved: [c0(nxyz), c1(nxyz), ...],
   elements in map order, wdsiz = 4 or 8.
 
+write_fld is the inverse: a collective MPI-IO writer for model outputs (e.g.
+Dist-DGN samples), readable by ParaView/VisIt through a .nek5000 metafile
+and by nekRS as a restart file (startFrom = "dgn0.f00001"+U+time=0).
+
 The graph is reconstructed from the mesh record (X): nodes are the GLL
 points in the file's element order (lattice index i + j*nq + k*nq^2, i
 fastest -- the same convention as the gnn plugin); global ids are assigned
@@ -17,6 +21,8 @@ by distributed coordinate coincidence matching (rendezvous hash over
 quantized coordinates). Any consistent numbering of the coincidence classes
 is valid downstream, since consumers only ever compare gids for equality.
 """
+
+import os
 
 import numpy as np
 
@@ -97,9 +103,172 @@ class FldHeader:
             arr.reshape(nel * self.nxyz, ncomp), dtype=np.float64
         )
 
-    def read_element_map(self, path):
-        m = np.fromfile(path, dtype=np.int32, count=self.nelo, offset=136)
+    def read_element_map(self, path, e0=0, e1=None):
+        """1-based global element numbers of file records [e0, e1)."""
+        e1 = self.nelo if e1 is None else e1
+        m = np.fromfile(
+            path, dtype=np.int32, count=e1 - e0, offset=136 + 4 * e0
+        )
         return m.byteswap() if self.swap else m
+
+
+# ---------------------------------------------------------------------------
+# Writer
+# ---------------------------------------------------------------------------
+
+HEADER_BYTES = 132
+ENDIAN_TAG = 6.54321
+
+# rdcode order of the records write_fld supports, with component counts
+_WRITE_FIELDS = (("U", 3), ("P", 1), ("T", 1))
+
+
+def gll_points_1d(np_pts):
+    """Points per direction nq from the GLL points per hex element."""
+    nq = int(round(np_pts ** (1.0 / 3.0)))
+    if nq**3 != np_pts:
+        raise ValueError(
+            f"Np={np_pts} is not a cube; only 3D hex meshes are supported"
+        )
+    return nq
+
+
+def fld_header(wdsiz, nq, nelo, nelgt, time, step, rdcode):
+    """132-byte header in Nek5000's mfo_write_hdr layout::
+
+    '#std',1x,i1,1x,i2,1x,i2,1x,i2,1x,i10,1x,i10,1x,e20.13,1x,i9,1x,i6,1x,i6,1x,10a
+
+    Readers (Nek5000 parse_std_hdr, FldHeader, pymech, VisIt) tokenize it,
+    so Python's E format for the time is equivalent to Fortran's e20.13.
+    """
+    hdr = (
+        f"#std {wdsiz:1d} {nq:2d} {nq:2d} {nq:2d} {nelo:10d} {nelgt:10d} "
+        f"{time:20.13E} {step:9d} {0:6d} {1:6d} {rdcode:<10s}"
+    )
+    if len(hdr) > HEADER_BYTES:
+        raise ValueError("Nek5000 header too long")
+    return hdr.ljust(HEADER_BYTES).encode("ascii")
+
+
+def fld_filename(directory, prefix, index):
+    """Nek5000 naming <prefix>0.f<index:05d> (the 0 is the file-id digit)."""
+    return os.path.join(directory, f"{prefix}0.f{index:05d}")
+
+
+def write_nek5000_metafile(path, prefix, n_steps, first=1):
+    """.nek5000 metafile listing <prefix>0.f%05d for ParaView/VisIt."""
+    with open(path, "w") as f:
+        f.write(f"filetemplate: {prefix}%01d.f%05d\n")
+        f.write(f"firsttimestep: {first}\n")
+        f.write(f"numtimesteps: {n_steps}\n")
+
+
+def write_fld(
+    comm,
+    filename,
+    coords,
+    element_ids,
+    fields=None,
+    time=0.0,
+    step=0,
+    precision=32,
+):
+    """Collectively write one single-file Nek5000 field file.
+
+    Every rank passes its own elements, in any order and any partition:
+    records are written in rank order at offsets from an exclusive scan of
+    the element counts (one Exscan, then one collective write per record
+    type), and the element map makes the file partition-independent.
+
+    Args:
+        comm: mpi4py communicator; every rank must call this.
+        coords: (n_elem_local, Np, 3) GLL coordinates (lattice order, x
+            fastest -- the gnn plugin's element-local node order).
+        element_ids: (n_elem_local,) 0-based global element ids. Over all
+            ranks they must be a permutation of 0..nelgt-1.
+        fields: dict with any of "U" (n_elem_local, Np, 3), "P" and "T"
+            (n_elem_local, Np). Written in the rdcode order X U P T.
+        time, step: header values. ParaView orders a .nek5000 series by
+            time, so give each file a distinct one.
+        precision: 32 or 64 bits per value.
+    """
+    from mpi4py import MPI
+
+    if precision not in (32, 64):
+        raise ValueError("precision must be 32 or 64")
+    dtype = np.float32 if precision == 32 else np.float64
+    wdsiz = precision // 8
+    fields = dict(fields or {})
+    unknown = set(fields) - {c for c, _ in _WRITE_FIELDS}
+    if unknown:
+        raise ValueError(f"unsupported field records {sorted(unknown)}")
+
+    coords = np.asarray(coords)
+    eids = np.asarray(element_ids, dtype=np.int64).reshape(-1)
+    n_elem = eids.shape[0]
+    if coords.ndim != 3 or coords.shape[0] != n_elem or coords.shape[2] != 3:
+        raise ValueError("coords must have shape (n_elem_local, Np, 3)")
+    np_pts = coords.shape[1]
+    nq = gll_points_1d(np_pts)
+
+    records = [("X", 3, coords)]
+    for code, ncomp in _WRITE_FIELDS:
+        if code in fields:
+            arr = np.asarray(fields[code])
+            want = (n_elem, np_pts, ncomp) if ncomp > 1 else (n_elem, np_pts)
+            if arr.shape != want:
+                raise ValueError(
+                    f"field {code} has shape {arr.shape}, expected {want}"
+                )
+            records.append((code, ncomp, arr.reshape(n_elem, np_pts, ncomp)))
+    rdcode = "".join(code for code, _, _ in records)
+
+    count = np.array([n_elem], dtype=np.int64)
+    nelgt = np.zeros(1, dtype=np.int64)
+    comm.Allreduce(count, nelgt, op=MPI.SUM)
+    nelgt = int(nelgt[0])
+    e_off = np.zeros(1, dtype=np.int64)
+    comm.Exscan(count, e_off, op=MPI.SUM)
+    e_off = int(e_off[0]) if comm.Get_rank() > 0 else 0
+
+    # The map must be a permutation of 0..nelgt-1; min/max plus the total
+    # count is a cheap necessary check that catches stale or mixed-up ids.
+    lim = np.array(
+        [eids.min() if n_elem else nelgt, -(eids.max() if n_elem else -1)],
+        dtype=np.int64,
+    )
+    comm.Allreduce(MPI.IN_PLACE, lim, op=MPI.MIN)
+    if lim[0] != 0 or -lim[1] != nelgt - 1:
+        raise ValueError(
+            f"global element ids span [{lim[0]}, {-lim[1]}], "
+            f"expected [0, {nelgt - 1}]"
+        )
+
+    if comm.Get_rank() == 0:
+        os.makedirs(os.path.dirname(os.path.abspath(filename)), exist_ok=True)
+    comm.Barrier()
+
+    fh = MPI.File.Open(comm, filename, MPI.MODE_WRONLY | MPI.MODE_CREATE)
+    try:
+        fh.Set_size(0)  # truncate an existing file
+        if comm.Get_rank() == 0:
+            fh.Write_at(
+                0, fld_header(wdsiz, nq, nelgt, nelgt, time, step, rdcode)
+            )
+            fh.Write_at(
+                HEADER_BYTES, np.array([ENDIAN_TAG], dtype=np.float32)
+            )
+        off = HEADER_BYTES + 4
+        fh.Write_at_all(off + 4 * e_off, (eids + 1).astype(np.int32))
+        off += 4 * nelgt
+        for _, ncomp, arr in records:
+            # (n, Np, ncomp) -> (n, ncomp, Np): component-major per element
+            blk = np.ascontiguousarray(np.transpose(arr, (0, 2, 1)), dtype=dtype)
+            elem_bytes = ncomp * np_pts * wdsiz
+            fh.Write_at_all(off + elem_bytes * e_off, blk)
+            off += elem_bytes * nelgt
+    finally:
+        fh.Close()
 
 
 def _mpi_min():
@@ -213,15 +382,17 @@ class FldSource:
         pos = self.hdr.read_field(self.mesh_file, "X", o0, o1)
         template = stencil_template(self.nq)
         gids = assign_gids(pos, template, self.Np, comm, periodic=self.periodic)
+        eids = self.hdr.read_element_map(self.mesh_file, o0, o1)
         elems = LocalElements(
             Np=self.Np,
             ordinals=np.arange(o0, o1, dtype=np.int64),
             pos=pos,
             gids=gids,
+            eids=eids.astype(np.int64) - 1,
         )
         return elems, template
 
-    def read_node_field(self, comm, spec, ncols=None):
+    def read_node_field(self, comm, spec, ncols=None, dtype=np.float64):
         """spec: (path, field_name) of a .f file field, e.g. (f, "U")."""
         path, name = spec
         hdr = FldHeader(path)
@@ -229,4 +400,4 @@ class FldSource:
             f"{path} is not compatible with the mesh file"
         )
         o0, o1 = self.my_ordinal_range(comm)
-        return hdr.read_field(path, name, o0, o1)
+        return hdr.read_field(path, name, o0, o1).astype(dtype, copy=False)

@@ -1,4 +1,4 @@
-"""Collective write check for nek_io.write_nek_field (run with mpiexec -n 3).
+"""Collective write check for repartition.fld.write_fld (mpiexec -n 3).
 
 Ranks own uneven element counts with an interleaved global numbering
 (global id g lives on rank g % size, except rank 0 also takes the tail), so
@@ -11,7 +11,8 @@ import sys
 import numpy as np
 from mpi4py import MPI
 
-import nek_io
+import nek_io  # noqa: F401  (puts 3rd_party/gnn on sys.path)
+from repartition.fld import FldHeader, write_fld
 
 comm = MPI.COMM_WORLD
 rank, size = comm.Get_rank(), comm.Get_size()
@@ -33,17 +34,20 @@ def element_data(g):
 
 coords = np.stack([element_data(g)[0] for g in gids]) if gids.size else np.zeros((0, np_pts, 3))
 vel = np.stack([element_data(g)[1] for g in gids]) if gids.size else np.zeros((0, np_pts, 3))
-nek_io.write_nek_field(comm, fname, coords, vel, gids, time=0.25, step=4, precision=64)
+write_fld(comm, fname, coords, gids, fields={"U": vel}, time=0.25, step=4, precision=64)
 comm.Barrier()
 
 if rank == 0:
-    out = nek_io.read_nek_field(fname)
-    assert sorted(out["emap"].tolist()) == list(range(nelgt)), out["emap"]
-    for rec, g in enumerate(out["emap"]):
+    h = FldHeader(fname)
+    emap = h.read_element_map(fname).astype(np.int64) - 1
+    assert sorted(emap.tolist()) == list(range(nelgt)), emap
+    xyz_all = h.read_field(fname, "X", 0, nelgt).reshape(nelgt, np_pts, 3)
+    uvw_all = h.read_field(fname, "U", 0, nelgt).reshape(nelgt, np_pts, 3)
+    for rec, g in enumerate(emap):
         xyz, uvw = element_data(g)
-        np.testing.assert_array_equal(out["coords"][rec], xyz)
-        np.testing.assert_array_equal(out["velocity"][rec], uvw)
+        np.testing.assert_array_equal(xyz_all[rec], xyz)
+        np.testing.assert_array_equal(uvw_all[rec], uvw)
     # rank-ordered records: rank 0's elements come first
     n0 = int(np.sum(owner == 0))
-    assert set(out["emap"][:n0].tolist()) == set(np.nonzero(owner == 0)[0].tolist())
+    assert set(emap[:n0].tolist()) == set(np.nonzero(owner == 0)[0].tolist())
     print("NEK_IO_MPI_OK", flush=True)

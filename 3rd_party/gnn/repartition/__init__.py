@@ -27,6 +27,23 @@ except ImportError:
     pass
 
 from .api import Repartitioner
+from .fld import (
+    FldHeader,
+    FldSource,
+    fld_filename,
+    write_fld,
+    write_nek5000_metafile,
+)
 from .sources import AdiosSource, BinSource, open_bp_read
 
-__all__ = ["AdiosSource", "BinSource", "Repartitioner", "open_bp_read"]
+__all__ = [
+    "AdiosSource",
+    "BinSource",
+    "FldHeader",
+    "FldSource",
+    "Repartitioner",
+    "fld_filename",
+    "open_bp_read",
+    "write_fld",
+    "write_nek5000_metafile",
+]

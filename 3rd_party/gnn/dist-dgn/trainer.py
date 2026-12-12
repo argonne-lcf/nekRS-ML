@@ -158,6 +158,9 @@ class DGNTrainer:
             self.online_timers = self.setup_online_timers()
 
         # ~~~~ Setup local graph
+        # Set by _maybe_repartition_graph when the graph is read through the
+        # repartition package (graph .bp, or gnn_outputs at another size).
+        self.repart = None
         (
             self.data_reduced,
             self.data_full,
@@ -969,6 +972,11 @@ class DGNTrainer:
         if RANK == 0:
             log.info("Setting up the graph ...")
         if not self.cfg.online:
+            repart_arrays = self._maybe_repartition_graph(
+                self.cfg.gnn_outputs_path
+            )
+            if repart_arrays is not None:
+                return repart_arrays
             main_path = self.cfg.gnn_outputs_path + "/"
         else:
             main_path = ""
@@ -1101,13 +1109,25 @@ class DGNTrainer:
         for k in ("pos_canonical", "periodic_shift", "dirichlet_mask",
                   "dirichlet_values", "boundary_id"):
             assert bc[k].shape[0] == n_nodes, f"{k} / pos_node size mismatch"
+        (
+            bc["periodic_vectors"],
+            bc["periodic_translational"],
+        ) = self._read_periodic_vectors_text(main_path)
+        self._log_bc(bc)
+        return bc
+
+    @staticmethod
+    def _read_periodic_vectors_text(main_path: str):
+        """The plugin's periodic_vectors text file -> ((n, 3), translational)."""
         import warnings
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # no data rows when not periodic
             pv = np.loadtxt(main_path + "periodic_vectors", ndmin=2)
-        bc["periodic_vectors"] = pv.reshape(-1, 3)
         with open(main_path + "periodic_vectors") as f:
-            bc["periodic_translational"] = " translational 1 " in f.readline() + " "
+            translational = " translational 1 " in f.readline() + " "
+        return pv.reshape(-1, 3), translational
+
+    def _log_bc(self, bc: dict) -> None:
         if RANK == 0:
             n_dir = COMM.reduce(bc["dirichlet_mask"].sum(axis=0), op=MPI.SUM, root=0)
             log.info(
@@ -1118,7 +1138,271 @@ class DGNTrainer:
             )
         else:
             COMM.reduce(bc["dirichlet_mask"].sum(axis=0), op=MPI.SUM, root=0)
+
+    # ------------------------------------------------------------------
+    # Repartitioned input (3rd_party/gnn/repartition)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def is_bp_path(path) -> bool:
+        """True for an ADIOS2 BP file/directory path."""
+        return str(path).rstrip("/").endswith(".bp")
+
+    def _import_repartition(self):
+        """The repartition package lives one level up (3rd_party/gnn/) so
+        that several models can share it."""
+        pkg_parent = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        )
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        import repartition
+
+        return repartition
+
+    def _maybe_repartition_graph(self, graph_path: str):
+        """Read the graph through the repartition package when needed.
+
+        A graph .bp (gnn_outputs_path ends in .bp) is always read through
+        AdiosSource and repartitioned: it is stored in the nekRS writers'
+        blocks, and the partitioner does not reproduce the writers' element
+        assignment even at the same rank count. A gnn_outputs directory is
+        repartitioned only when it was written at another rank count
+        (gnn_outputs_size, or detected from the file names).
+
+        Besides the graph, the boundary-condition data and the conditional
+        node features are routed to the new partition; edge_disp is rebuilt
+        from element-local coordinates, which is how the plugin defines it.
+
+        Returns the load_graph_data tuple, or None for the native path.
+        """
+        bp_graph = self.is_bp_path(graph_path)
+        src_size = int(self.cfg.get("gnn_outputs_size", 0) or 0)
+        have_native = False
+        if not bp_graph:
+            have_native = os.path.exists(
+                os.path.join(
+                    graph_path, "pos_node_rank_%d_size_%d.bin" % (RANK, SIZE)
+                )
+            )
+            have_native = bool(COMM.allreduce(int(have_native), op=MPI.MIN))
+            if (src_size == 0 or src_size == SIZE) and have_native:
+                return None
+
+        repartition = self._import_repartition()
+        method = str(self.cfg.get("repartition_method", "parrsb"))
+        if bp_graph:
+            src = repartition.AdiosSource(graph_path, comm=COMM)
+        else:
+            src = repartition.BinSource(graph_path, src_size=src_size or None)
+            if src.src_size == SIZE and have_native:
+                return None
+        if RANK == 0:
+            log.info(
+                f"Repartitioning graph from size {src.src_size} to {SIZE} "
+                f"(method={method})"
+            )
+        self.repart = repartition.Repartitioner(
+            src, COMM, method=method, edge_disp=True
+        )
+        arrs = self.repart.graph_arrays()
+        self.Np = np.array([float(self.repart.Np)], dtype=np.float32)
+
+        cond_node_features = np.array([])
+        if self.cfg.cond_node_features:
+            cond_node_features = self._read_graph_node_fields(
+                {"cond_node_features": (None, np.float64)}
+            )["cond_node_features"]
+        self.bc_graph = self._load_bc_data_repart(arrs)
+
+        return (
+            arrs["pos"],
+            arrs["global_ids"],
+            arrs["edge_index"].astype(np.int64).T,
+            arrs["local_unique_mask"],
+            arrs["halo_unique_mask"],
+            cond_node_features,
+        )
+
+    def _graph_has(self, name: str) -> bool:
+        """Does the repartitioned graph source carry the node variable?"""
+        src = self.repart.source
+        if self.is_bp_path(self.cfg.gnn_outputs_path):
+            return name in src.graph_variables
+        return os.path.exists(src._path(name, 0))
+
+    def _read_graph_node_fields(self, specs: dict) -> dict:
+        """Read per-node graph variables and route them to this rank.
+
+        specs: name -> (ncols or None to infer, dtype). Returns name ->
+        (n_nodes_local, ncols) array. gnn_outputs files are interleaved
+        rows; graph.bp variables are component-major per writer block
+        without fieldOffset padding (hence padded=False).
+        """
+        src = self.repart.source
+        out = {}
+        if self.is_bp_path(self.cfg.gnn_outputs_path):
+            repartition = self._import_repartition()
+            n_total = int(src.node_offsets[-1])
+            with repartition.open_bp_read(self.cfg.gnn_outputs_path, COMM) as st:
+                st.begin_step()
+                avail = st.available_variables()
+                for name, (ncols, dtype) in specs.items():
+                    if ncols is None:
+                        shape = int(str(avail[name]["Shape"]).split(",")[0])
+                        ncols = shape // n_total
+                    out[name] = self.repart.read_field(
+                        (st, name), ncols, padded=False, dtype=dtype
+                    )
+                st.end_step()
+        else:
+            for name, (ncols, dtype) in specs.items():
+                if ncols is None:
+                    n0 = int(src.ne_per_src[0]) * src.Np
+                    nbytes = os.path.getsize(src._path(name, 0))
+                    ncols = nbytes // (np.dtype(dtype).itemsize * n0)
+                out[name] = self.repart.read_field(
+                    lambda s, n=name: src._path(n, s), ncols, dtype=dtype
+                )
+        return out
+
+    def _load_bc_data_repart(self, arrs: dict):
+        """Boundary-condition data for a repartitioned graph (see
+        load_bc_data for the native layout and the plugin_bcs modes)."""
+        mode = str(self.cfg.get("plugin_bcs", "auto")).lower()
+        if mode in ("false", "0", "none", "off"):
+            return None
+        if not self._graph_has("pos_canonical"):
+            if mode in ("true", "1", "on"):
+                raise FileNotFoundError(
+                    "plugin_bcs=true but the BC data (pos_canonical, ...) is "
+                    f"missing from {self.cfg.gnn_outputs_path}; regenerate it "
+                    "with the updated nekRS gnn plugin"
+                )
+            if RANK == 0:
+                log.info("Plugin BC data not found: legacy graph setup")
+            return None
+
+        bc = self._read_graph_node_fields({
+            "pos_canonical": (3, np.float64),
+            "periodic_shift": (3, np.float64),
+            "dirichlet_mask": (3, np.int32),
+            "dirichlet_values": (3, np.float64),
+            "boundary_id": (1, np.int32),
+        })
+        bc["boundary_id"] = bc["boundary_id"].reshape(-1)
+        bc["edge_disp"] = arrs["edge_disp"]
+
+        if self.is_bp_path(self.cfg.gnn_outputs_path):
+            payload = None
+            if RANK == 0:
+                repartition = self._import_repartition()
+                with repartition.open_bp_read(self.cfg.gnn_outputs_path) as st:
+                    st.begin_step()
+                    info = np.asarray(st.read("periodic_info")).reshape(-1)
+                    pv = np.zeros((0, 3))
+                    if int(info[1]) > 0:
+                        pv = np.asarray(st.read("periodic_vectors")).reshape(-1, 3)
+                    st.end_step()
+                payload = (pv.astype(np.float64), bool(info[0]))
+            bc["periodic_vectors"], bc["periodic_translational"] = COMM.bcast(
+                payload, root=0
+            )
+        else:
+            (
+                bc["periodic_vectors"],
+                bc["periodic_translational"],
+            ) = self._read_periodic_vectors_text(self.cfg.gnn_outputs_path + "/")
+        self._log_bc(bc)
         return bc
+
+    def list_field_files(self, data_dir: str, field_name: str = "u") -> list:
+        """Snapshot files fld_<field>_*_rank_R_size_S.bin to load, sorted.
+
+        Without a repartitioner each rank lists its own files. With one, the
+        source rank-0 files are listed and _load_snapshot reads the matching
+        files of every source rank collectively.
+        """
+        if self.repart is None:
+            token = f"rank_{RANK}_"
+        else:
+            token = f"_rank_0_size_{self.repart.source.src_size}."
+        files = [
+            item
+            for item in os.listdir(data_dir)
+            if (f"fld_{field_name}" in item) and (token in item)
+        ]
+        files.sort(key=lambda x: int(x.split(".")[0].split("_")[-1]))
+        return [os.path.join(data_dir, f) for f in files]
+
+    def _load_snapshot(self, file_name: str, dim: int) -> np.ndarray:
+        """One node-level snapshot in this rank's layout. With an active
+        repartitioner file_name is the source rank-0 file."""
+        if self.repart is not None:
+            src_size = self.repart.source.src_size
+
+            def path_for(s, p=file_name):
+                return p.replace(
+                    f"_rank_0_size_{src_size}", f"_rank_{s}_size_{src_size}"
+                )
+
+            return self.repart.read_field(path_for, ncols=dim)
+        return self.load_data(file_name, dtype=np.float64).reshape((-1, dim))
+
+    def _load_field_data_bp(self, bp_path: str) -> None:
+        """Snapshots from a multi-step training-data .bp written by
+        gnn_t::writeToFileBP in the same run as the graph .bp.
+
+        Each ADIOS step holds one snapshot of field bp_field_name. A field
+        written with more components than input_node_features (e.g. 3D u for
+        a 2-feature model) is read whole and truncated: AdiosSource locates
+        each writer block from the variable's true component count.
+        """
+        if self.repart is None or not self.is_bp_path(self.cfg.gnn_outputs_path):
+            raise RuntimeError(
+                f"reading {bp_path} needs gnn_outputs_path to be the graph .bp "
+                "written by the same nekRS run: the training data is stored in "
+                "that run's writer blocks"
+            )
+        repartition = self._import_repartition()
+        src = self.repart.source
+        name = str(self.cfg.get("bp_field_name", "u"))
+        n_feat = self.cfg.input_node_features
+        ncomp = None
+        n_snap = 0
+        with repartition.open_bp_read(bp_path, COMM) as st:
+            for _ in st.steps():
+                if ncomp is None:
+                    shape = st.available_variables()[name]["Shape"]
+                    total = int(str(shape).split(",")[0])
+                    ncomp = total // int(src.fo_offsets[-1])
+                    if ncomp < n_feat:
+                        raise ValueError(
+                            f"{bp_path}:{name} has {ncomp} components, "
+                            f"input_node_features={n_feat}"
+                        )
+                src.attach_field_stream(st)
+                u = self.repart.read_field(name, ncols=ncomp)[:, :n_feat]
+                self.data_list.append({"x": self.prepare_snapshot_data(u)})
+                n_snap += 1
+        if RANK == 0:
+            log.info(f"Loaded {n_snap} snapshots of '{name}' from {bp_path}")
+
+    def train_data_path(self) -> str:
+        """Where the training snapshots live: train_data_path if set, else
+        trainingData.bp next to a graph .bp, else gnn_outputs_path."""
+        path = self.cfg.get("train_data_path", None)
+        if path:
+            return str(path)
+        if self.is_bp_path(self.cfg.gnn_outputs_path):
+            graph_dir = os.path.dirname(str(self.cfg.gnn_outputs_path).rstrip("/"))
+            return os.path.join(graph_dir, "trainingData.bp")
+        return self.cfg.gnn_outputs_path
+
+    def stats_path(self, data_dir: str) -> str:
+        """data_stats.npz of a dataset; next to the file for a .bp."""
+        if self.is_bp_path(data_dir):
+            return str(data_dir).rstrip("/")[: -len(".bp")] + "_data_stats.npz"
+        return data_dir + "/data_stats.npz"
 
     def setup_local_graph(self):
         """
@@ -1342,7 +1626,10 @@ class DGNTrainer:
                     "[RANK %d]: Assembling halo_ids_list using reduced graph"
                     % (RANK)
                 )
-            if not self.cfg.online:
+            # Online runs cache the halo metadata in the DB; a repartitioned
+            # graph computes it in memory for the current partition.
+            cache_halo = self.cfg.online and self.client is not None
+            if not self.cfg.online and self.repart is None:
                 path_to_ew = (
                     self.cfg.gnn_outputs_path
                     + "/edge_weights_rank_%d_size_%d" % (RANK, SIZE)
@@ -1368,7 +1655,7 @@ class DGNTrainer:
                     self.load_data(path_to_halo_info, extension=".npy")
                 )
             else:
-                if self.client.file_exists(
+                if cache_halo and self.client.file_exists(
                     f"halo_info_rank_{RANK}_size_{SIZE}"
                 ):
                     halo_info = torch.tensor(
@@ -1400,9 +1687,11 @@ class DGNTrainer:
                             % (RANK, time.time() - tic)
                         )
                     halo_info = halo_info_glob[RANK]
-                    self.client.put_array(
-                        f"halo_info_rank_{RANK}_size_{SIZE}", halo_info.numpy()
-                    )
+                    if cache_halo:
+                        self.client.put_array(
+                            f"halo_info_rank_{RANK}_size_{SIZE}",
+                            halo_info.numpy(),
+                        )
 
                     tic = time.time()
                     node_degree = create_halo_info_par.get_node_degree(
@@ -1413,10 +1702,11 @@ class DGNTrainer:
                             "[RANK %d]: computed node degree in %f sec"
                             % (RANK, time.time() - tic)
                         )
-                    self.client.put_array(
-                        f"node_degree_rank_{RANK}_size_{SIZE}",
-                        node_degree.numpy(),
-                    )
+                    if cache_halo:
+                        self.client.put_array(
+                            f"node_degree_rank_{RANK}_size_{SIZE}",
+                            node_degree.numpy(),
+                        )
 
                     tic = time.time()
                     edge_freq = create_halo_info_par.get_edge_weights(
@@ -1428,10 +1718,11 @@ class DGNTrainer:
                             "[RANK %d]: computed edge weights in %f sec"
                             % (RANK, time.time() - tic)
                         )
-                    self.client.put_array(
-                        f"edge_weight_rank_{RANK}_size_{SIZE}",
-                        edge_weight.to(torch.float32).numpy(),
-                    )
+                    if cache_halo:
+                        self.client.put_array(
+                            f"edge_weight_rank_{RANK}_size_{SIZE}",
+                            edge_weight.to(torch.float32).numpy(),
+                        )
 
             self.neighboring_procs = np.unique(halo_info[:, 3])
             n_nodes_local = self.data_reduced.pos.shape[0]
@@ -1689,30 +1980,20 @@ class DGNTrainer:
             log.info("Loading field data...")
         field_name = "u"  # velocity
 
-        # read files
-        if not self.cfg.online:
-            file_list = os.listdir(data_dir)
-            files = [
-                item
-                for item in file_list
-                if (f"fld_{field_name}" in item) and (f"rank_{RANK}_" in item)
-            ]
-            files.sort(key=lambda x: int(x.split(".")[0].split("_")[-1]))
-        else:
+        if self.cfg.online:
             log.warning("Online backends not implemented for this model yet")
             COMM.Abort(1)
 
-        # populate dataset
-        if not self.cfg.online:
-            path_prepend = data_dir + "/"
-            files = [path_prepend + file for file in files]
-        log.info(f"[RANK {RANK}]: Found {len(files)} field files to load")
+        # read files
+        files = []
+        if self.is_bp_path(data_dir):
+            self._load_field_data_bp(data_dir)
+        else:
+            files = self.list_field_files(data_dir, field_name)
+            log.info(f"[RANK {RANK}]: Found {len(files)} field files to load")
         for i in range(len(files)):
             tic = time.time()
-            data_x = self.load_data(files[i], dtype=np.float64).reshape((
-                -1,
-                self.cfg.input_node_features,
-            ))
+            data_x = self._load_snapshot(files[i], self.cfg.input_node_features)
             toc = time.time()
             if self.cfg.online:
                 self.online_timers["trainDataTime"].append(toc - tic)
@@ -1754,11 +2035,12 @@ class DGNTrainer:
 
         # Compute statistics for normalization
         stats = {"x": []}
+        stats_file = self.stats_path(data_dir)
         if "stats" not in self.data.keys():
-            if os.path.exists(data_dir + f"/data_stats.npz"):
+            if os.path.exists(stats_file):
                 n_features = self.cfg.input_node_features
                 if RANK == 0:
-                    npzfile = np.load(data_dir + f"/data_stats.npz")
+                    npzfile = np.load(stats_file)
                     stats_arr_x = np.stack([
                         npzfile["x_mean"][0, :n_features],
                         npzfile["x_std"][0, :n_features],
@@ -1768,14 +2050,12 @@ class DGNTrainer:
                 COMM.Bcast(stats_arr_x, root=0)
                 stats["x"] = [stats_arr_x[0], stats_arr_x[1]]
                 if RANK == 0:
-                    log.info(
-                        f"Read training data statistics from {data_dir}/data_stats.npz"
-                    )
+                    log.info(f"Read training data statistics from {stats_file}")
             else:
                 x_mean, x_std = self.compute_statistics(data["train"], "x")
                 if RANK == 0 and not self.cfg.online:
                     np.savez(
-                        data_dir + f"/data_stats.npz",
+                        stats_file,
                         x_mean=x_mean,
                         x_std=x_std,
                     )
@@ -1853,8 +2133,7 @@ class DGNTrainer:
         if RANK == 0:
             log.info("In setup_train_data...")
 
-        data_dir = self.cfg.gnn_outputs_path
-        data, stats = self.load_field_data(data_dir)
+        data, stats = self.load_field_data(self.train_data_path())
 
         # Materialize per-feature stats as torch tensors in the model dtype.
         # If we leave them as numpy (their on-disk form), the per-snapshot
@@ -1927,12 +2206,12 @@ class DGNTrainer:
         """
         Load the normalizationstatistics for the training data
         """
-        data_dir = self.cfg.gnn_outputs_path
+        stats_file = self.stats_path(self.train_data_path())
         stats = {"x": []}
-        if os.path.exists(data_dir + f"/data_stats.npz"):
+        if os.path.exists(stats_file):
             n_features = self.cfg.input_node_features
             if RANK == 0:
-                npzfile = np.load(data_dir + f"/data_stats.npz")
+                npzfile = np.load(stats_file)
                 stats_arr_x = np.stack([
                     npzfile["x_mean"][0, :n_features],
                     npzfile["x_std"][0, :n_features],

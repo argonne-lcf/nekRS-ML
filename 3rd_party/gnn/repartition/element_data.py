@@ -1,6 +1,7 @@
 """Element-block data model shared by sources / partitioners / rebuild."""
 
 from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
 
@@ -20,6 +21,10 @@ class LocalElements:
     pos: np.ndarray  # (Ne*Np, 3) float64
     gids: np.ndarray  # (Ne*Np,) int64
     fields: dict = field(default_factory=dict)  # name -> (Ne*Np, k) float64
+    # 0-based nekRS global element id of each element, when the source has
+    # it (gnn plugin global_element_ids, .f element map). Needed to write
+    # node data back as partition-independent Nek5000 field files.
+    eids: Optional[np.ndarray] = None  # (Ne,) int64
 
     @property
     def n_elements(self):

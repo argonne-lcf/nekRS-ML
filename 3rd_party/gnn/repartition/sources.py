@@ -149,17 +149,33 @@ class BinSource(ElementSource):
             ordinals=np.arange(o0, o1, dtype=np.int64),
             pos=pos,
             gids=gids,
+            eids=self._read_element_ids(o0, o1),
         )
         return elems, template
 
-    def read_node_field(self, comm, path_for_src_rank, ncols):
+    def _read_element_ids(self, o0, o1):
+        """Global element ids (global_element_ids_*.bin, one int64 per
+        element), or None for outputs written before the plugin wrote them.
+        """
+        if not os.path.exists(self._path("global_element_ids", 0)):
+            return None
+        parts = [
+            _read_slice(
+                self._path("global_element_ids", s), np.int64, 1, el0, nel
+            ).reshape(-1)
+            for s, el0, nel in self._overlaps(o0, o1)
+        ]
+        if parts:
+            return np.concatenate(parts)
+        return np.empty(0, dtype=np.int64)
+
+    def read_node_field(self, comm, path_for_src_rank, ncols, dtype=np.float64):
         """Read a node-level field laid out like the graph nodes (rows may
         be fieldOffset-padded past N on each source rank); returns this
-        rank's ordinal-range slice, (n_local_nodes, ncols) float64."""
+        rank's ordinal-range slice, (n_local_nodes, ncols) of dtype (the
+        on-disk type: float64 for fields, int32 for plugin masks)."""
         o0, o1 = self.my_ordinal_range(comm)
-        return self._read_node_slices(
-            o0, o1, path_for_src_rank, np.float64, ncols
-        )
+        return self._read_node_slices(o0, o1, path_for_src_rank, dtype, ncols)
 
 
 ALIGN_SIZE_BYTES = 256
@@ -250,6 +266,7 @@ class AdiosSource(ElementSource):
             n_list, num_edges, self.Np, fo_list = self._read_manifest(
                 stream, w, np_pts
             )
+            self.graph_variables = set(stream.available_variables())
             stream.end_step()
 
         self.num_edges_per_src = num_edges
@@ -384,7 +401,8 @@ class AdiosSource(ElementSource):
         """
         o0, o1 = self.my_ordinal_range(comm)
         np_pts = self.Np
-        pos_parts, gid_parts = [], []
+        pos_parts, gid_parts, eid_parts = [], [], []
+        have_eids = "global_element_ids" in self.graph_variables
 
         with open_bp_read(self.graph_path, self.comm or comm) as stream:
             stream.begin_step()
@@ -413,6 +431,18 @@ class AdiosSource(ElementSource):
                         dtype=np.int64,
                     ).reshape(-1)
                 )
+                if have_eids:
+                    # one entry per element, writer blocks at el_offsets
+                    eid_parts.append(
+                        np.asarray(
+                            stream.read(
+                                "global_element_ids",
+                                [int(self.el_offsets[s]) + el0],
+                                [nel],
+                            ),
+                            dtype=np.int64,
+                        ).reshape(-1)
+                    )
 
             template = None
             if comm.Get_rank() == 0:
@@ -435,11 +465,19 @@ class AdiosSource(ElementSource):
             if gid_parts
             else np.empty(0, dtype=np.int64)
         )
+        eids = None
+        if have_eids:
+            eids = (
+                np.concatenate(eid_parts)
+                if eid_parts
+                else np.empty(0, dtype=np.int64)
+            )
         elems = LocalElements(
             Np=np_pts,
             ordinals=np.arange(o0, o1, dtype=np.int64),
             pos=pos,
             gids=gids,
+            eids=eids,
         )
         return elems, template
 
@@ -451,13 +489,17 @@ class AdiosSource(ElementSource):
         """
         self._field_stream = stream
 
-    def read_node_field(self, comm, spec, ncols, padded=True):
+    def read_node_field(
+        self, comm, spec, ncols, padded=True, dtype=np.float64
+    ):
         """Read a node-level field variable and slice this rank's ordinals.
 
         spec is a variable name, or a (stream, name) pair to read from a
         stream other than the attached one. padded=True uses the
         alignStride'd per-writer strides of in_u/out_u; padded=False assumes
-        a graph.bp-style unpadded stride of N_w.
+        a graph.bp-style unpadded stride of N_w (the per-node graph
+        variables, e.g. the boundary-condition arrays). dtype is the type of
+        the returned array.
         """
         if isinstance(spec, tuple):
             stream, name = spec
@@ -482,10 +524,10 @@ class AdiosSource(ElementSource):
                 el0 * np_pts,
                 nel * np_pts,
                 ncols,
-                np.float64,
+                dtype,
             )
             for s, el0, nel in self._overlaps(o0, o1)
         ]
         if parts:
             return np.concatenate(parts, axis=0)
-        return np.empty((0, ncols), dtype=np.float64)
+        return np.empty((0, ncols), dtype=dtype)

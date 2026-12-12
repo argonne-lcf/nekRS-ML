@@ -19,10 +19,11 @@ class Repartitioner:
                           f"/u_step_10.bin", ncols=3)
     """
 
-    def __init__(self, source, comm, method="parrsb"):
+    def __init__(self, source, comm, method="parrsb", edge_disp=False):
         self.source = source
         self.comm = comm
         self.method = method
+        self.edge_disp = edge_disp
         self.Np = source.Np
 
         # Per-call cost of the last read_field, for callers collecting timers.
@@ -35,22 +36,28 @@ class Repartitioner:
         self._arrays = None
 
     def graph_arrays(self):
-        """The five per-rank arrays the trainer consumes (see rebuild)."""
+        """The five per-rank arrays the trainer consumes (see rebuild), plus
+        edge_disp when the Repartitioner was built with edge_disp=True."""
         if self._arrays is None:
             self._arrays = rebuild_graph_arrays(
-                self.elems, self.template, self.comm
+                self.elems, self.template, self.comm, edge_disp=self.edge_disp
             )
         return self._arrays
 
-    def read_field(self, path_for_src_rank, ncols):
+    def read_field(self, path_for_src_rank, ncols, **read_kwargs):
         """Read a source node-level field and route it to the new layout.
+
+        read_kwargs go to the source's read_node_field (e.g. dtype, or
+        padded for AdiosSource).
 
         Returns the routed array. A caller that wants the cost of the last
         such call reads ``rp.read_time`` (the stream/file read) and
         ``rp.route_time`` (the redistribution) afterwards; both are set on
         every call, so the timing never changes what this returns.
         """
-        local = self.source.read_node_field(self.comm, path_for_src_rank, ncols)
+        local = self.source.read_node_field(
+            self.comm, path_for_src_rank, ncols, **read_kwargs
+        )
         self.read_time = getattr(self.source, "read_time", 0.0)
         tic = perf_counter()
         redistributed_field = self.routing.route_node_array(local, self.comm)
@@ -65,3 +72,9 @@ class Repartitioner:
     @property
     def n_nodes_local(self):
         return self.elems.n_nodes
+
+    @property
+    def element_ids(self):
+        """0-based nekRS global element id of each local element, or None
+        when the source does not carry them."""
+        return self.elems.eids

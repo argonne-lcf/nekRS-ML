@@ -90,14 +90,16 @@ def _load_validation_snapshots(trainer, data_dir: str):
     same ``idx_full2reduced``). We pull those off the trainer; no graph is
     rebuilt for the validation set.
     """
-    field_name = "u"
-    file_list = os.listdir(data_dir)
-    files = [
-        f for f in file_list
-        if (f"fld_{field_name}" in f) and (f"rank_{RANK}_" in f)
-    ]
-    files.sort(key=lambda x: int(x.split(".")[0].split("_")[-1]))
-    files = [os.path.join(data_dir, f) for f in files]
+    if trainer.is_bp_path(data_dir):
+        if RANK == 0:
+            log.warning(
+                f"[validation] {data_dir}: validation snapshots from .bp "
+                "files are not supported yet"
+            )
+        return []
+    # The trainer lists and reads the files in its own layout, so this also
+    # works when the graph was repartitioned (files of another rank count).
+    files = trainer.list_field_files(data_dir, "u")
     if RANK == 0:
         log.info(
             f"[validation] Found {len(files)} field files in {data_dir}"
@@ -118,9 +120,7 @@ def _load_validation_snapshots(trainer, data_dir: str):
         # mean-subtract, no std-divide). They are compared against the
         # un-scaled prediction in infer() and plotted directly. Do NOT add
         # normalization here; the loader's contract is "raw on-disk values".
-        data_x = trainer.load_data(path, dtype=np.float64).reshape(
-            (-1, n_features)
-        )
+        data_x = trainer._load_snapshot(path, n_features)
         data_x = data_x[:N_gll, :]                    # drop any padding
         data_x = data_x[idx_full2reduced_np, :]       # full -> reduced layout
         data_x = data_x[:n_nodes_local, :]            # owned nodes only
@@ -276,12 +276,8 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
     # Nek5000 field output
     nek_writer = None
     if cfg.get("nek_output", False):
-        nek_writer = nek_io.NekSampleWriter(
-            COMM,
-            cfg.gnn_outputs_path,
-            trainer.idx_reduced2full.cpu().numpy(),
-            n_nodes_local,
-            precision=int(cfg.nek_output_precision),
+        nek_writer = nek_io.NekSampleWriter.from_trainer(
+            trainer, COMM, precision=int(cfg.nek_output_precision)
         )
 
     # Sampling loop
@@ -318,7 +314,7 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
 
         # Write the sample as a Nek5000 field file
         if nek_writer is not None:
-            fname = nek_io.nek_field_filename(
+            fname = nek_io.fld_filename(
                 cfg.nek_output_path, cfg.nek_output_prefix, i + 1
             )
             # time = sample index so ParaView shows the samples as distinct

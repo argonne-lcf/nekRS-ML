@@ -412,6 +412,42 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
                                                             {client->_global_N},
                                                             {client->_offset_N},
                                                             {client->_N});
+    // Global (0-based) element id of each local element, one entry per element in
+    // writer-rank order, so model outputs can be written back as .f files.
+    hlong _nel = mesh->Nelements, global_nel = 0, offset_nel = 0;
+    MPI_Allreduce(&_nel, &global_nel, 1, MPI_HLONG, MPI_SUM, comm);
+    MPI_Exscan(&_nel, &offset_nel, 1, MPI_HLONG, MPI_SUM, comm);
+    if (rank == 0) offset_nel = 0;
+    std::vector<hlong> global_element_ids(mesh->Nelements);
+    for (dlong e = 0; e < mesh->Nelements; e++) {
+        global_element_ids[e] = static_cast<hlong>(nek::localElementIdToGlobal(e));
+    }
+    auto eidInts = client->_write_io.DefineVariable<hlong>("global_element_ids",
+                                                            {(size_t)global_nel},
+                                                            {(size_t)offset_nel},
+                                                            {(size_t)_nel});
+    // Conditional node features, component-major per writer block like pos_node.
+    adios2::Variable<dfloat> condFloats;
+    if (cond_node_features) {
+        const size_t nc = nCondFeatures;
+        condFloats = client->_write_io.DefineVariable<dfloat>("cond_node_features",
+                                                            {client->_global_N * nc},
+                                                            {client->_offset_N * nc},
+                                                            {client->_N * nc});
+    }
+    // Periodic lattice vectors (the periodic_vectors text file of gnnWrite):
+    // periodic_info = {translational, count}, rank 0 only.
+    const int nPerVec = static_cast<int>(periodic_vectors.size());
+    int periodic_info[2] = {periodic_translational ? 1 : 0, nPerVec};
+    std::vector<double> periodic_flat;
+    for (const auto &v : periodic_vectors) periodic_flat.insert(periodic_flat.end(), v.begin(), v.end());
+    auto perInfoInts = client->_write_io.DefineVariable<int>("periodic_info", {2}, {0}, {2});
+    adios2::Variable<double> perVecFloats;
+    if (nPerVec > 0) {
+        perVecFloats = client->_write_io.DefineVariable<double>("periodic_vectors",
+                                                            {(size_t)(3 * nPerVec)}, {0},
+                                                            {(size_t)(3 * nPerVec)});
+    }
     auto NpInts = client->_write_io.DefineVariable<dlong>("Np", {1}, {0}, {1});
     auto NInts = client->_write_io.DefineVariable<hlong>("N", {_size}, {0}, {_size});
     auto numedgesInts = client->_write_io.DefineVariable<hlong>("num_edges", {_size}, {0}, {_size});
@@ -432,7 +468,11 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
     graphWriter.Put<dlong>(dirMaskInts, dirichlet_mask);
     graphWriter.Put<dfloat>(dirValFloats, dirichlet_values);
     graphWriter.Put<dlong>(bidInts, boundary_id);
+    graphWriter.Put<hlong>(eidInts, global_element_ids.data());
+    if (cond_node_features) graphWriter.Put<dfloat>(condFloats, cond_node_features);
     if (rank == 0) {
+        graphWriter.Put<int>(perInfoInts, periodic_info);
+        if (nPerVec > 0) graphWriter.Put<double>(perVecFloats, periodic_flat.data());
         graphWriter.Put<dlong>(NpInts, &mesh->Np);
         graphWriter.Put<hlong>(NInts, gathered_N);
         graphWriter.Put<hlong>(numedgesInts, gathered_num_edges);

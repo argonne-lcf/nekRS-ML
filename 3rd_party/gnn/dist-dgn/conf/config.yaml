@@ -86,9 +86,21 @@ target_loss: 0
 # plotting the connecivity (can take some time)
 plot_connectivity : False
 
-# specify path to gnn_outputs here (case directory)  
+# Graph input. Either the gnn_outputs_poly_* directory written by the nekRS gnn
+# plugin (gnnWrite) or the ADIOS2 graph .bp written by gnnWriteADIOS. A .bp
+# graph, or a gnn_outputs directory written at a different rank count, is read
+# through the repartition package (3rd_party/gnn/repartition) and
+# redistributed onto the current ranks.
 gnn_outputs_path: ${work_dir}/gnn_outputs_poly_7/
 traj_data_path: ${work_dir}/traj_poly_1/
+# Training snapshots: fld_u_* files in a gnn_outputs directory, or the
+# multi-step .bp written by gnn_t::writeToFileBP in the same run as the graph
+# .bp. null -> gnn_outputs_path, or trainingData.bp next to a graph .bp.
+train_data_path: null
+bp_field_name: u # ADIOS2 variable holding the snapshots
+# Rank count of the gnn_outputs .bin files (0 = detect from the file names)
+gnn_outputs_size: 0
+repartition_method: parrsb # parrsb, rcb, block
 
 # Online training
 online: False
@@ -99,8 +111,9 @@ validation_data_path: ${gnn_outputs_path}
 
 # Inference-time Nek5000 field output (.f files for ParaView and nekRS restart)
 # Samples are written as <nek_output_path>/<nek_output_prefix>0.f%05d plus a
-# <nek_output_prefix>.nek5000 metafile. Needs global_element_ids_* in
-# gnn_outputs_path (written by the gnn plugin). Sample k is stored with time k
+# <nek_output_prefix>.nek5000 metafile. Needs the global element ids written
+# by the gnn plugin (global_element_ids_* files, or the graph .bp variable),
+# for any rank count of the inference run. Sample k is stored with time k
 # so ParaView shows the samples as separate steps. Restart nekRS from a sample
 # with: startFrom = "dgn0.f00001"+U+time=0
 # (+U reads velocity only and keeps the nekRS mesh; +time=0 resets the clock)

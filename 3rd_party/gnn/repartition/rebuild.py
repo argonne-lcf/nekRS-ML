@@ -48,13 +48,22 @@ def _shared_flags(uniq_gids, comm):
     return shared
 
 
-def rebuild_graph_arrays(elems, template_edges, comm):
+def rebuild_graph_arrays(elems, template_edges, comm, edge_disp=False):
     """Return the five trainer arrays for the current partition.
 
     template_edges: (Et, 2) int64, intra-element edges in [0, Np).
     Returns dict with pos (N,3) f8, global_ids (N,1) i8, edge_index (E,2) i4
     records (matching the on-disk .bin layout), local_unique_mask (N,) i4,
     halo_unique_mask (N,) i4.
+
+    edge_disp=True adds edge_disp (E,3) f8, aligned with edge_index: the
+    physical displacement pos[col 0] - pos[col 1] measured inside the element
+    that contributes the edge, i.e. before the endpoints are mapped to their
+    representatives. This is what the gnn plugin writes as edge_disp
+    (gnn_bc.cpp fill_intra_element_disp): it stays correct across periodic
+    seams, where a representative may sit a lattice vector away from the
+    element's own copy of the node. Duplicate edges keep the first
+    contribution; the copies differ only by mesh round-off.
     """
     np_pts = elems.Np
     ne = elems.n_elements
@@ -90,13 +99,18 @@ def rebuild_graph_arrays(elems, template_edges, comm):
     a = rep[ei[:, 0]]
     b = rep[ei[:, 1]]
     keep = a != b
-    key = np.unique(a[keep] * n + b[keep])
+    key, first = np.unique(a[keep] * n + b[keep], return_index=True)
     edge_index = np.stack([key // n, key % n], axis=1)
 
-    return {
+    out = {
         "pos": np.ascontiguousarray(elems.pos, dtype=np.float64),
         "global_ids": gids.reshape(-1, 1),
         "edge_index": edge_index.astype(np.int32),
         "local_unique_mask": local_unique_mask,
         "halo_unique_mask": halo_unique_mask,
     }
+    if edge_disp:
+        pos = np.asarray(elems.pos, dtype=np.float64)
+        ei_kept = ei[keep][first]
+        out["edge_disp"] = pos[ei_kept[:, 0]] - pos[ei_kept[:, 1]]
+    return out

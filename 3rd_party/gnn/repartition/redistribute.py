@@ -39,6 +39,18 @@ class Routing:
         recv = recv[self._node_perm(self.recv_order)]
         return recv.reshape(-1) if squeeze else recv
 
+    def route_element_array(self, arr, comm):
+        """Route a per-element (Ne_local,) or (Ne_local, k) array."""
+        arr = np.ascontiguousarray(arr)
+        squeeze = arr.ndim == 1
+        if squeeze:
+            arr = arr.reshape(-1, 1)
+        recv = alltoallv_2d(
+            arr[self.send_order], self.scounts, self.rcounts, comm
+        )
+        recv = recv[self.recv_order]
+        return recv.reshape(-1) if squeeze else recv
+
 
 def redistribute_elements(elems, dest, comm):
     """Ship elements to dest ranks; receiver orders them by global ordinal.
@@ -73,5 +85,10 @@ def redistribute_elements(elems, dest, comm):
             k: routing.route_node_array(v, comm)
             for k, v in elems.fields.items()
         },
+        eids=(
+            None
+            if elems.eids is None
+            else routing.route_element_array(elems.eids, comm)
+        ),
     )
     return new, routing
