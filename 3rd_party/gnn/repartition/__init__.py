@@ -29,8 +29,10 @@ except ImportError:
 from .api import Repartitioner
 from .fld import (
     FldHeader,
+    FldPartitionReader,
     FldSource,
     fld_filename,
+    read_nek5000_metafile,
     write_fld,
     write_nek5000_metafile,
 )
@@ -40,10 +42,12 @@ __all__ = [
     "AdiosSource",
     "BinSource",
     "FldHeader",
+    "FldPartitionReader",
     "FldSource",
     "Repartitioner",
     "fld_filename",
     "open_bp_read",
+    "read_nek5000_metafile",
     "write_fld",
     "write_nek5000_metafile",
 ]

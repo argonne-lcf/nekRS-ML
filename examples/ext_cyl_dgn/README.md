@@ -57,8 +57,27 @@ Finally, simply execute the run script **from the compute nodes** with
 ./run.sh
 ```
 
-The `run.sh` script is composed of X steps:
+The `run.sh` script is composed of 5 steps:
 
-- ...
-
-
+- **nekRS JIT compilation** of the case (`--build-only`).
+- **nekRS run.** At setup the `gnn` plugin writes the graph, the conditioning
+  features (`gnnCondFeatures`) and the boundary-condition data (periodicity,
+  Dirichlet values, global element ids) to `gnn_outputs_poly_3/`, at the
+  nekRS partition. During the run the UDF writes a standard `.f` checkpoint
+  every `snapshotInterval` steps after step `snapshotStart` (see `[CASEDATA]`
+  in `ext_cyl_3d.par`); nekRS lists them in `ext_cyl_3d.nek5000`. These are
+  the training snapshots: no separate training-data files are written.
+- **Halo information** for training at the nekRS rank count
+  (`create_halo_info_par.py`).
+- **Training** (`main.py`) with `gnn_outputs_path=gnn_outputs_poly_3` and
+  `train_data_path=ext_cyl_3d.nek5000`. The velocity of each `.f` file is read
+  straight into the graph partition by global element id, so the trainer can
+  also run at a different rank count than nekRS: the graph is then
+  repartitioned in memory (`3rd_party/gnn/repartition`) and the halo
+  information computed on the fly. The `.f` files must be written at the
+  graph's polynomial order (`gnnPolynomialOrder = polynomialOrder`).
+- **Inference** (`inference.py`) generates 5 samples of the velocity field,
+  reports the best-matching training snapshot of each (MSE and R^2), and
+  writes them as Nek5000 field files: open `nek_samples/dgn.nek5000` in
+  ParaView or VisIt, or restart nekRS from a sample with
+  `startFrom = "nek_samples/dgn0.f00001"+U+time=0`.

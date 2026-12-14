@@ -1221,13 +1221,157 @@ class EnsembleTest(NekRSMLTest):
         ])
 
 
+class DistDGNOfflineFldTest(NekRSMLOfflineRepartTest):
+    """End-to-end Dist-DGN pipeline of examples/ext_cyl_dgn, shortened.
+
+    nekRS runs for num_steps steps at its own, fixed rank count
+    (nekrs_ranks): the gnn plugin writes the graph and the
+    boundary-condition data to gnn_outputs_poly_<N>, and the UDF writes a
+    .f checkpoint every snapshot_interval steps -- the training snapshots,
+    listed by <case>.nek5000. The trainer then reads the graph natively
+    when the test runs at nekrs_ranks, or repartitions it in memory
+    otherwise, reads the velocity straight from the .f files by global
+    element id, and trains a small model for a few steps against
+    target_loss. Running at several rpn values with one target_loss checks
+    that the loss does not depend on the partition. Finally inference, at
+    the test's rank count, writes one sample as a Nek5000 field file plus
+    its .nek5000 metafile.
+    """
+
+    def __init__(self, **kwargs):
+        kwargs.setdefault("model", "dist-dgn")
+        self.num_steps = kwargs.pop("num_steps", 40)
+        self.snapshot_interval = kwargs.pop("snapshot_interval", 4)
+        self.train_steps = kwargs.pop("train_steps", 4)
+        super().__init__(**kwargs)
+
+    @property
+    def nek5000_file(self):
+        return os.path.join(self.stagedir, f"{self.case}.nek5000")
+
+    @property
+    def nek_samples_dir(self):
+        return os.path.join(self.stagedir, "nek_samples")
+
+    def shorten_run_cmd(self):
+        """Run num_steps steps and snapshot from the start (the example
+        runs 15000 steps and snapshots only the developed wake)."""
+        return lst2cmd([
+            "sed -i",
+            f"-e 's/^numSteps *=.*/numSteps = {self.num_steps}/'",
+            "-e 's/^snapshotStart *=.*/snapshotStart = 0/'",
+            f"-e 's/^snapshotInterval *=.*/snapshotInterval = {self.snapshot_interval}/'",
+            f"{self.case}.par",
+        ])
+
+    def halo_info_cmd(self, nranks, rpn):
+        """Halo files for the native route (training at nekrs_ranks)."""
+        return lst2cmd(
+            self.mpiexec_n(nranks, rpn)
+            + [
+                "python",
+                os.path.join(self.gnn_dir, "create_halo_info_par.py"),
+                "--POLY",
+                str(self.gnn_order),
+                "--PATH",
+                self.gnn_output_dir,
+            ]
+        )
+
+    def set_prerun_cmds(self):
+        nekrs_rpn = min(
+            self.nekrs_ranks,
+            self.current_partition.extras["ranks_per_node"],
+        )
+        self.prerun_cmds += [self.setup_cmd(), self.source_cmd()]
+        if self.repartition_method == "parrsb":
+            self.prerun_cmds += self.parrsb_shim_cmds()
+        self.prerun_cmds += [
+            self.shorten_run_cmd(),
+            self.nekrs_cmd_n(
+                self.nekrs_ranks,
+                nekrs_rpn,
+                extra_args=[f"--build-only {self.nekrs_ranks}"],
+            ),
+            self.nekrs_cmd_n(self.nekrs_ranks, nekrs_rpn),
+            self.halo_info_cmd(self.nekrs_ranks, nekrs_rpn),
+        ]
+
+    def model_opts(self):
+        """Shared by training and inference: inference rebuilds the same
+        (small) architecture to load the trained weights."""
+        return [
+            "model_name=graph_transformer",
+            "hierarchical_attention=True",
+            "k_summary=4",
+            "n_transformer_layers=2",
+            "mlp_hidden_channels=32",
+            "readout_mixed_precision=True",
+            "input_node_features=2",
+            "cond_node_features=True",
+            "plugin_bcs=true",
+            f"repartition_method={self.repartition_method}",
+            f"gnn_outputs_path={self.gnn_output_dir}",
+            f"train_data_path={self.nek5000_file}",
+            f"model_dir={os.path.join(self.stagedir, 'saved_models')}",
+        ]
+
+    def set_executable_options(self):
+        self.executable = lst2cmd([
+            "python",
+            os.path.join(self.gnn_dir, "main.py"),
+        ])
+        self.executable_opts = self.model_opts() + [
+            "batch_size=2",
+            f"phase1_steps={self.train_steps}",
+            "phase2_steps=0",
+            f"target_loss={self.target_loss}",
+        ]
+
+    def set_postrun_cmds(self):
+        self.postrun_cmds += [
+            lst2cmd(
+                self.mpiexec
+                + [
+                    "python",
+                    os.path.join(self.gnn_dir, "inference.py"),
+                    "model_task=inference",
+                    *self.model_opts(),
+                    "num_gen_samples=1",
+                    "nek_output=True",
+                    f"nek_output_path={self.nek_samples_dir}",
+                ]
+            ),
+        ]
+
+    @sanity_function
+    def check_run(self):
+        return sn.all([
+            self.check_nekrs_exit_code(),
+            sn.assert_found(
+                r"SUCCESS! GNN training validated!",
+                self.stdout,
+                msg="Dist-DGN training failed validation.",
+            ),
+            sn.assert_found(
+                r"Wrote \S+/nek_samples/dgn\.nek5000 \(1 samples\)",
+                self.stdout,
+                msg="Dist-DGN inference wrote no Nek5000 sample.",
+            ),
+        ])
+
+
 class DistDGNUnitTest(RunOnlyTest):
     """Run the dist-dgn pytest suite (``3rd_party/gnn/dist-dgn/tests``)
     against the installed nekRS tree on a single compute node.
 
     The suite runs on CPU and needs no case data. It covers graph
     symmetrization and edge displacements, periodic RoPE, the Dirichlet
-    constraint helpers, and the hierarchical attention modules.
+    constraint helpers, the hierarchical attention modules, rank invariance,
+    and the I/O around the model: Nek5000 field-file writing, repartitioned
+    plugin outputs, and .f training data routed by global element id. The
+    MPI cases (mpiexec on the allocated node) and the pymech cross-checks
+    run as part of it.
     """
 
     nekrs_build = fixture(NekRSBuild, scope="environment")
@@ -1263,7 +1407,7 @@ class DistDGNUnitTest(RunOnlyTest):
         self.prerun_cmds += [
             f"python -m venv --system-site-packages {self.venv_path}",
             f"source {self.venv_path}/bin/activate",
-            "pip install -q torch_geometric hydra-core pytest einops",
+            "pip install -q torch_geometric hydra-core pytest einops pymech",
         ]
         self.env_vars |= {
             # Keep the install tree clean: no __pycache__ or .pytest_cache.

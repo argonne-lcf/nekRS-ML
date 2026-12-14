@@ -55,6 +55,8 @@ echo "export FI_CXI_RX_MATCH_MODE=hybrid" >> $RFILE # required by parRSB
 
 # Temporary workaround while waiting on bugfix in runtime
 echo "export UR_L0_USE_COPY_ENGINE=0" >> $RFILE
+# oneCCL all_to_all (Dist-DGN halo exchange) on Aurora
+echo "export CCL_ALLTOALLV_MONOLITHIC_KERNEL=0" >> $RFILE
 
 echo -e "\n# Precompilation" >>$RFILE
 echo "mpiexec -n 12 -ppn 12 --cpu-bind=list:${CPU_BIND_LIST} -- $NEKRS_HOME/bin/nekrs --setup ${case} --backend ${NEKRS_BACKEND} --build-only 12" >> $RFILE
@@ -65,10 +67,16 @@ echo "mpiexec -n ${TOTAL_RANKS} -ppn ${RANKS_PER_NODE} --cpu-bind=list:${CPU_BIN
 echo -e "\n# Generate the halo_info, edge_weights and node_degree files" >>$RFILE
 echo "mpiexec -n ${TOTAL_RANKS} -ppn ${RANKS_PER_NODE} --cpu-bind=list:${CPU_BIND_LIST} python ${NEKRS_HOME}/3rd_party/gnn/dist-dgn/create_halo_info_par.py --POLY 3 --PATH ./gnn_outputs_poly_3" >> $RFILE
 
-echo -e "\n# Train model" >>$RFILE
-echo "mpiexec -n ${TOTAL_RANKS} -ppn ${RANKS_PER_NODE} --cpu-bind=list:${CPU_BIND_LIST} python ${NEKRS_HOME}/3rd_party/gnn/dist-dgn/main.py activation_checkpointing=True batch_size=8 mlp_hidden_channels=128 n_mlp_hidden_layers=2 input_node_features=2 cond_node_features=True phase1_steps=300 phase2_steps=700 lr_phase12=0.001 lr_phase23=0.0002 gnn_outputs_path=${PWD}/gnn_outputs_poly_3 verbose=True 2>&1 | tee train_\${JOBID}.log" >> $RFILE
+# Model settings shared by training and inference (inference must rebuild the
+# same architecture to load the trained weights)
+MODEL_OPTS="precision=fp32 readout_mixed_precision=True model_name=graph_transformer hierarchical_attention=True k_summary=4 n_transformer_layers=4 mlp_hidden_channels=128 n_mlp_hidden_layers=2 input_node_features=2 cond_node_features=True plugin_bcs=true"
+# Graph + BC data from the gnn plugin, training snapshots from the nekRS .f checkpoints
+DATA_OPTS="gnn_outputs_path=\${PWD}/gnn_outputs_poly_3 train_data_path=\${PWD}/${case}.nek5000"
 
-echo -e "\n# Perform inference and generate files for visualization" >>$RFILE
-echo "mpiexec -n ${TOTAL_RANKS} -ppn ${RANKS_PER_NODE} --cpu-bind=list:${CPU_BIND_LIST} python ${NEKRS_HOME}/3rd_party/gnn/dist-dgn/inference.py model_task=inference num_gen_samples=5 mlp_hidden_channels=128 n_mlp_hidden_layers=2 input_node_features=2 cond_node_features=True gnn_outputs_path=${PWD}/gnn_outputs_poly_3 model_dir=${PWD}/saved_models verbose=True postprocess=True 2>&1 | tee inference_\${JOBID}.log" >> $RFILE
+echo -e "\n# Train model" >>$RFILE
+echo "mpiexec -n ${TOTAL_RANKS} -ppn ${RANKS_PER_NODE} --cpu-bind=list:${CPU_BIND_LIST} python ${NEKRS_HOME}/3rd_party/gnn/dist-dgn/main.py ${MODEL_OPTS} ${DATA_OPTS} activation_checkpointing=True batch_size=8 phase1_steps=300 phase2_steps=700 lr_phase12=0.001 lr_phase23=0.0002 verbose=True 2>&1 | tee train_\${JOBID}.log" >> $RFILE
+
+echo -e "\n# Generate samples as Nek5000 field files (nek_samples/dgn.nek5000 for ParaView)" >>$RFILE
+echo "mpiexec -n ${TOTAL_RANKS} -ppn ${RANKS_PER_NODE} --cpu-bind=list:${CPU_BIND_LIST} python ${NEKRS_HOME}/3rd_party/gnn/dist-dgn/inference.py model_task=inference ${MODEL_OPTS} ${DATA_OPTS} model_dir=\${PWD}/saved_models num_gen_samples=5 nek_output=True nek_output_path=\${PWD}/nek_samples validate=True validation_data_path=\${PWD}/${case}.nek5000 verbose=True 2>&1 | tee inference_\${JOBID}.log" >> $RFILE
 chmod u+x $RFILE
 

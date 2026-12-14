@@ -1,5 +1,4 @@
 #!/bin/bash
 
-rm -r gnn_outputs_poly*
-rm -r saved_models outputs ckpt
-rm run.sh train.log nekrs.log inference.log
+rm -rf gnn_outputs_poly* saved_models outputs ckpt nek_samples
+rm -f run.sh *.log ext_cyl_3d0.f* ext_cyl_3d.nek5000 ext_cyl_3d_data_stats.npz

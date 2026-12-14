@@ -1,7 +1,6 @@
 # @package _global_
 verbose: False
 timers: False
-postprocess: False
 statistics: False
 seed: 12
 backend: null
@@ -83,9 +82,6 @@ transform_z: false
 # Correctness validation
 target_loss: 0
 
-# plotting the connecivity (can take some time)
-plot_connectivity : False
-
 # Graph input. Either the gnn_outputs_poly_* directory written by the nekRS gnn
 # plugin (gnnWrite) or the ADIOS2 graph .bp written by gnnWriteADIOS. A .bp
 # graph, or a gnn_outputs directory written at a different rank count, is read
@@ -93,9 +89,16 @@ plot_connectivity : False
 # redistributed onto the current ranks.
 gnn_outputs_path: ${work_dir}/gnn_outputs_poly_7/
 traj_data_path: ${work_dir}/traj_poly_1/
-# Training snapshots: fld_u_* files in a gnn_outputs directory, or the
-# multi-step .bp written by gnn_t::writeToFileBP in the same run as the graph
-# .bp. null -> gnn_outputs_path, or trainingData.bp next to a graph .bp.
+# Training snapshots, one of
+#  - nekRS .f checkpoints of the run that wrote the graph: the <case>.nek5000
+#    metafile nekRS writes, a glob such as /path/<case>0.f*, or one .f file.
+#    The velocity is read straight into the graph partition by global element
+#    id (needs the plugin's global_element_ids); the .f files must be written
+#    at the graph's polynomial order (gnnPolynomialOrder = polynomialOrder).
+#  - fld_u_* files in a gnn_outputs directory,
+#  - the multi-step .bp written by gnn_t::writeToFileBP in the same run as the
+#    graph .bp.
+# null -> gnn_outputs_path, or trainingData.bp next to a graph .bp.
 train_data_path: null
 bp_field_name: u # ADIOS2 variable holding the snapshots
 # Rank count of the gnn_outputs .bin files (0 = detect from the file names)
@@ -105,7 +108,8 @@ repartition_method: parrsb # parrsb, rcb, block
 # Online training
 online: False
 
-# Inference-time validation
+# Inference-time validation: best-match MSE/R^2 of each sample against the
+# snapshots of validation_data_path (any train_data_path format except .bp)
 validate: False
 validation_data_path: ${gnn_outputs_path}
 

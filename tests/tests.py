@@ -9,6 +9,7 @@ from nekrs import (
     NekRSMLOnlineTest,
     EnsembleTest,
     DistDGNUnitTest,
+    DistDGNOfflineFldTest,
 )
 import os
 
@@ -293,3 +294,24 @@ class PeriodicHillEnsemble(EnsembleTest):
 @rfm.simple_test
 class DistDGNUnit(DistDGNUnitTest):
     pass
+
+
+@rfm.simple_test
+class ExtCylDGNOfflineFld(DistDGNOfflineFldTest):
+    num_nodes = parameter([1])
+    # nekRS always runs on 4 ranks: rpn=4 trains on the plugin's own
+    # partition, rpn=2 on a graph repartitioned in memory. Avoid 3 ranks on
+    # Aurora (torch xccl all_to_all hangs there).
+    ranks_per_node = parameter([2, 4])
+
+    def __init__(self):
+        super().__init__(
+            case="ext_cyl_3d",
+            directory="ext_cyl_dgn",
+            nn=self.num_nodes,
+            rpn=self.ranks_per_node,
+            time_dependency="time_independent",
+            target_loss=6.1762e-01,
+            nekrs_ranks=4,
+        )
+        self.tags |= {"ext_cyl_dgn", "dgn_offline"}

@@ -7,10 +7,9 @@ numSteps = 15000
 timeStepper = tombo2
 dt = targetCFL=2.0 + max=2e-2 + initial=1e-5
 
-#checkpointControl = simulationTime
-#checkpointInterval = 0
+# Checkpoints (the training snapshots) are written by the UDF, see [CASEDATA]
 checkpointControl = steps
-checkpointInterval = 1000
+checkpointInterval = 0
 
 regularization = hpfrt + nModes=2 + scalingCoeff=5
 
@@ -27,3 +26,8 @@ residualTol = 1.0e-5
 gnnPolynomialOrder = 3
 gnnCondFeatures = wallDistance, inflowDistance, yCoordinate
 
+[CASEDATA]
+# Training snapshots: a .f checkpoint every snapshotInterval steps after step
+# snapshotStart (80 snapshots with numSteps = 15000)
+snapshotStart = 7000
+snapshotInterval = 100

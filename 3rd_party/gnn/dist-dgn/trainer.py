@@ -3,7 +3,9 @@ Trainer for distributed, consistent graph neural network
 """
 
 import sys
+import glob
 import os
+import re
 import socket
 from typing import Optional, Union, Tuple, Dict, Any
 import logging
@@ -38,7 +40,6 @@ import create_halo_info_par
 import step_sampler
 from diffusion_process import DiffusionProcess
 from losses import batch_wise_mean, vlb_loss
-import postprocess
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +162,8 @@ class DGNTrainer:
         # Set by _maybe_repartition_graph when the graph is read through the
         # repartition package (graph .bp, or gnn_outputs at another size).
         self.repart = None
+        self._fld_reader = None  # FldPartitionReader, built on first .f read
+        self._fld_checked = False
         (
             self.data_reduced,
             self.data_full,
@@ -236,9 +239,12 @@ class DGNTrainer:
         self.iteration = 0
         self.sample_counter = 0
         if self.cfg.restart:
+            # load from a legacy-named file if need be, but keep saving
+            # under the current name (self.ckpt_path)
+            ckpt_file = self.resolve_saved_path(self.ckpt_path)
             if RANK == 0:
-                log.info(f"Loading model checkpoint from {self.ckpt_path}")
-            ckpt = torch.load(self.ckpt_path, weights_only=False, map_location="cpu")
+                log.info(f"Loading model checkpoint from {ckpt_file}")
+            ckpt = torch.load(ckpt_file, weights_only=False, map_location="cpu")
             self.model.load_state_dict(ckpt["model_state_dict"])
             self.iteration = ckpt["iteration"] + 1
             self.loss_hist_train = ckpt["loss_hist_train"]
@@ -258,9 +264,10 @@ class DGNTrainer:
                 self.loss_hist_train = loss_hist_train_new
                 self.loss_hist_val = loss_hist_val_new
         if self.cfg.model_task == "inference":
+            model_file = self.resolve_saved_path(self.model_path)
             if RANK == 0:
-                log.info(f"Loading model checkpoint from {self.model_path}")
-            ckpt = torch.load(self.model_path, weights_only=False, map_location="cpu")
+                log.info(f"Loading model checkpoint from {model_file}")
+            ckpt = torch.load(model_file, weights_only=False, map_location="cpu")
             self.model.load_state_dict(ckpt["model_state_dict"])
 
         # ~~~~ Set optimizer
@@ -318,6 +325,43 @@ class DGNTrainer:
                 gradient_as_bucket_view=True,
                 device_ids=[DEVICE_ID + self.cfg.device_skip],
             )
+
+    @staticmethod
+    def resolve_saved_path(path: str) -> str:
+        """Model/checkpoint file to load, accepting legacy names.
+
+        Saved files are named after the model header, which no longer
+        contains the rank count: the weights are replicated on every rank,
+        so a model trained at one rank count loads at any other. Files
+        written before that change carry a _SIZE_<n> tag
+        (DGT_POLY_3_SIZE_4_SEED_12_...); when path does not exist, such a
+        file is used instead, preferring the current rank count.
+        """
+        if os.path.exists(path):
+            return path
+        directory, name = os.path.split(path)
+        m = re.match(r"^(DG[NT]_POLY_\d+)(_SEED_.*)$", name)
+        if m is None:
+            return path
+        pattern = re.compile(
+            "^" + re.escape(m.group(1)) + r"_SIZE_(\d+)" + re.escape(m.group(2)) + "$"
+        )
+        try:
+            candidates = os.listdir(directory or ".")
+        except FileNotFoundError:
+            return path
+        matches = [(pattern.match(f), f) for f in candidates]
+        legacy = sorted((int(mm.group(1)), f) for mm, f in matches if mm)
+        if not legacy:
+            return path
+        size_match = [f for s, f in legacy if s == SIZE]
+        chosen = size_match[0] if size_match else legacy[0][1]
+        if RANK == 0:
+            log.warning(
+                f"{path} not found; loading legacy rank-count-tagged file "
+                f"{chosen}"
+            )
+        return os.path.join(directory, chosen)
 
     def checkpoint(self):
         if RANK == 0:
@@ -439,8 +483,7 @@ class DGNTrainer:
                 "emb_width": self.cfg.emb_width,
                 "learnable_variance": self.cfg.learnable_variance,
                 "activation_checkpointing": self.cfg.activation_checkpointing,
-                "name": "DGN_POLY_%d_SIZE_%d_SEED_%d"
-                % (poly, SIZE, self.cfg.seed),
+                "name": "DGN_POLY_%d_SEED_%d" % (poly, self.cfg.seed),
             }
             model = gnn.DistributedDGN(arch)
         elif self.cfg.model_name == "graph_transformer":
@@ -463,8 +506,7 @@ class DGNTrainer:
                     "readout_mixed_precision", False
                 ),
                 "activation_checkpointing": self.cfg.activation_checkpointing,
-                "name": "DGT_POLY_%d_SIZE_%d_SEED_%d"
-                % (poly, SIZE, self.cfg.seed),
+                "name": "DGT_POLY_%d_SEED_%d" % (poly, self.cfg.seed),
             }
             model = gtr.DistributedDGT(arch)
         else:
@@ -1315,13 +1357,118 @@ class DGNTrainer:
         self._log_bc(bc)
         return bc
 
-    def list_field_files(self, data_dir: str, field_name: str = "u") -> list:
-        """Snapshot files fld_<field>_*_rank_R_size_S.bin to load, sorted.
+    @staticmethod
+    def is_fld_file(path) -> bool:
+        """A Nek5000 field file: <case>0.f00001, ..."""
+        return re.search(r"\.f\d{5}$", str(path)) is not None
 
-        Without a repartitioner each rank lists its own files. With one, the
-        source rank-0 files are listed and _load_snapshot reads the matching
-        files of every source rank collectively.
+    @classmethod
+    def is_fld_path(cls, path) -> bool:
+        """Training data given as nekRS .f files: a .nek5000 metafile, one
+        .f file, or a glob pattern of .f files."""
+        p = str(path).rstrip("/")
+        return (
+            p.endswith(".nek5000")
+            or cls.is_fld_file(p)
+            or any(c in os.path.basename(p) for c in "*?[")
+        )
+
+    def list_fld_files(self, path: str) -> list:
+        """The .f files of a .nek5000 metafile / glob / single file. Listed
+        on rank 0 and broadcast."""
+        files, err = None, None
+        if RANK == 0:
+            p = str(path).rstrip("/")
+            try:
+                if p.endswith(".nek5000"):
+                    files = self._import_repartition().read_nek5000_metafile(p)
+                elif self.is_fld_file(p):
+                    files = [p]
+                else:
+                    files = sorted(glob.glob(p))
+                missing = [f for f in files if not os.path.exists(f)]
+                if missing:
+                    err = f"{len(missing)} .f files of {p} are missing: {missing[0]} ..."
+                elif not files:
+                    err = f"no .f files found for {p}"
+            except (OSError, ValueError) as e:
+                err = str(e)
+        files, err = COMM.bcast((files, err), root=0)
+        if err:
+            raise FileNotFoundError(err)
+        return files
+
+    def local_element_ids(self) -> np.ndarray:
+        """0-based nekRS global element id of each local graph element, in
+        the graph's element order (native gnn_outputs or repartitioned)."""
+        eids = None
+        if self.repart is not None:
+            eids = self.repart.element_ids
+        else:
+            path = os.path.join(
+                str(self.cfg.gnn_outputs_path),
+                f"global_element_ids_rank_{RANK}_size_{SIZE}.bin",
+            )
+            if os.path.exists(path):
+                eids = np.fromfile(path, dtype=np.int64)
+        if not COMM.allreduce(eids is not None, op=MPI.LAND):
+            raise FileNotFoundError(
+                f"{self.cfg.gnn_outputs_path} has no global element ids: "
+                "regenerate it with a nekRS build whose gnn plugin writes "
+                "global_element_ids"
+            )
+        return eids
+
+    def _load_fld_snapshot(self, path: str, dim: int) -> np.ndarray:
+        """Velocity of a .f file in this rank's graph layout.
+
+        The first call builds the record routing from the file's element map
+        (FldPartitionReader); the first file carrying the mesh is checked
+        against the graph coordinates, which catches .f files from another
+        mesh or polynomial order.
         """
+        if self._fld_reader is None:
+            repartition = self._import_repartition()
+            np_pts = int(round(float(np.asarray(self.Np).reshape(-1)[0])))
+            self._fld_reader = repartition.FldPartitionReader(
+                COMM, self.local_element_ids(), np_pts, path
+            )
+        if not self._fld_checked and self._fld_reader.has_field(path, "X"):
+            self._check_fld_coordinates(path)
+            self._fld_checked = True
+        u = self._fld_reader.read(path, "U")
+        if u.shape[1] < dim:
+            raise ValueError(
+                f"{path}: velocity has {u.shape[1]} components, "
+                f"input_node_features={dim}"
+            )
+        return u[:, :dim]
+
+    def _check_fld_coordinates(self, path: str) -> None:
+        x = self._fld_reader.read(path, "X")
+        ref = np.asarray(self.data_full.pos_orig, dtype=np.float64)[: x.shape[0]]
+        err = COMM.allreduce(float(np.abs(x - ref).max(initial=0.0)), op=MPI.MAX)
+        scale = COMM.allreduce(float(np.abs(ref).max(initial=0.0)), op=MPI.MAX)
+        tol = 1e-5 * scale + 1e-7
+        if err > tol:
+            raise ValueError(
+                f"{path}: mesh coordinates differ from the graph by {err:.3e} "
+                f"(tolerance {tol:.1e}); the .f files do not belong to the "
+                "run that wrote gnn_outputs"
+            )
+        if RANK == 0:
+            log.info(f"{path}: mesh matches the graph (max |dx| = {err:.2e})")
+
+    def list_field_files(self, data_dir: str, field_name: str = "u") -> list:
+        """Snapshot files to load, sorted: nekRS .f files (see is_fld_path),
+        or fld_<field>_*_rank_R_size_S.bin files of a gnn_outputs directory.
+
+        For .bin files without a repartitioner each rank lists its own files.
+        With one, the source rank-0 files are listed and _load_snapshot reads
+        the matching files of every source rank collectively.
+        """
+        if self.is_fld_path(data_dir):
+            return self.list_fld_files(data_dir)
         if self.repart is None:
             token = f"rank_{RANK}_"
         else:
@@ -1337,6 +1484,8 @@ class DGNTrainer:
     def _load_snapshot(self, file_name: str, dim: int) -> np.ndarray:
         """One node-level snapshot in this rank's layout. With an active
         repartitioner file_name is the source rank-0 file."""
+        if self.is_fld_file(file_name):
+            return self._load_fld_snapshot(file_name, dim)
         if self.repart is not None:
             src_size = self.repart.source.src_size
 
@@ -1399,7 +1548,13 @@ class DGNTrainer:
         return self.cfg.gnn_outputs_path
 
     def stats_path(self, data_dir: str) -> str:
-        """data_stats.npz of a dataset; next to the file for a .bp."""
+        """data_stats.npz of a dataset: <name>_data_stats.npz next to a .bp
+        or .nek5000 file, data_stats.npz in the directory otherwise."""
+        if self.is_fld_path(data_dir):
+            p = str(data_dir).rstrip("/")
+            if p.endswith(".nek5000"):
+                return p[: -len(".nek5000")] + "_data_stats.npz"
+            return os.path.join(os.path.dirname(p), "data_stats.npz")
         if self.is_bp_path(data_dir):
             return str(data_dir).rstrip("/")[: -len(".bp")] + "_data_stats.npz"
         return data_dir + "/data_stats.npz"
@@ -2425,20 +2580,6 @@ class DGNTrainer:
                 "dataTransfer", self.timer_step, time.time() - tic
             )
 
-        if (
-            self.cfg.postprocess
-            and self.iteration == 0
-            and self.cfg.cond_node_features
-        ):
-            n_local = int(graph.n_nodes_local)
-            postprocess.plot_2d_field(
-                COMM,
-                graph.pos[:n_local].to(torch.float32).numpy(),
-                graph.cond_node_features[:n_local].cpu().to(torch.float32).numpy(),
-                f"cond_node_features.png",
-            )
-            COMM.Barrier()
-
         self.s_optimizer.zero_grad()
 
         # re-allocate send buffer
@@ -2497,29 +2638,6 @@ class DGNTrainer:
             # Hard constraint: Dirichlet entries are clean (x_r = x_0) at
             # every diffusion step, exactly as sample() imposes them.
             field_r = dirichlet.constrain_noised(field_r, field_start, BC_mask)
-        if self.cfg.postprocess and self.iteration % 100 == 0:
-            n_local = int(graph.n_nodes_local)
-            pos_owned = graph.pos[:n_local].to(torch.float32).numpy()
-            # data.batch == 0 selects the first batch element's full
-            # (n_local + n_halo) rows; further [:n_local] drops the halo.
-            postprocess.plot_2d_field(
-                COMM,
-                pos_owned,
-                field_r[data.batch == 0][:n_local].cpu().to(torch.float32).numpy(),
-                f"field_r_r{r[0]}_iter{self.iteration}.png",
-            )
-            postprocess.plot_2d_field(
-                COMM,
-                pos_owned,
-                data
-                .x[data.batch == 0, : self.cfg.input_node_features][:n_local]
-                .cpu()
-                .to(torch.float32)
-                .numpy(),
-                f"data_x_r{r[0]}_iter{self.iteration}.png",
-            )
-            COMM.Barrier()
-
         # Prediction
         tic = time.time()
         debug_perlayer: Optional[Dict[str, Any]] = (
@@ -2588,23 +2706,6 @@ class DGNTrainer:
         else:
             # epsilon-prediction (default): model predicts the noise
             mse_target = noise
-        if self.cfg.postprocess and self.iteration % 100 == 0:
-            n_local = int(graph.n_nodes_local)
-            pos_owned = graph.pos[:n_local].to(torch.float32).numpy()
-            postprocess.plot_2d_field(
-                COMM,
-                pos_owned,
-                model_pred[data.batch == 0][:n_local].detach().cpu().to(torch.float32).numpy(),
-                f"model_pred_r{r[0]}_iter{self.iteration}.png",
-            )
-            postprocess.plot_2d_field(
-                COMM,
-                pos_owned,
-                mse_target[data.batch == 0][:n_local].cpu().to(torch.float32).numpy(),
-                f"target_r{r[0]}_iter{self.iteration}.png",
-            )
-            COMM.Barrier()
-
         if SIZE == 1 or not self.cfg.consistency:
             if BC_mask is None:
                 mse_term = batch_wise_mean(

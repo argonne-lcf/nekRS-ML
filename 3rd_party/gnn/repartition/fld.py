@@ -28,6 +28,7 @@ import numpy as np
 
 from .element_data import LocalElements
 from .mpiutil import alltoallv, alltoallv_2d
+from .redistribute import Routing
 from .templates import stencil_template
 
 
@@ -163,6 +164,164 @@ def write_nek5000_metafile(path, prefix, n_steps, first=1):
         f.write(f"numtimesteps: {n_steps}\n")
 
 
+
+def read_nek5000_metafile(path):
+    """Field files a .nek5000 metafile lists, in step order.
+
+    nekRS writes <case>.nek5000 next to its checkpoints::
+
+        filetemplate: <case>%01d.f%05d
+        firsttimestep: 0
+        numtimesteps: <n>
+
+    Relative templates are resolved against the metafile's directory.
+    """
+    keys = {}
+    with open(path) as f:
+        for line in f:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                keys[k.strip().lower()] = v.strip()
+    try:
+        template = keys["filetemplate"]
+        first = int(keys.get("firsttimestep", 0))
+        n = int(keys["numtimesteps"])
+    except KeyError as e:
+        raise ValueError(f"{path}: not a .nek5000 metafile (missing {e})")
+    base = os.path.dirname(os.path.abspath(path))
+    if not os.path.isabs(template):
+        template = os.path.join(base, template)
+    return [template % (0, step) for step in range(first, first + n)]
+
+
+def _block_lo(h, n, size):
+    """First item of block h when n items are block-distributed."""
+    return -(-h * n // size)
+
+
+class FldPartitionReader:
+    """Read .f node fields straight into an existing element partition.
+
+    The target partition is given by the 0-based nekRS global element id of
+    each local element (gnn plugin global_element_ids, or
+    Repartitioner.element_ids), in local element order. The .f files of a
+    run store elements in writer order with a map of their global ids, so
+    each rank reads one contiguous block of file records and the records
+    are routed to the ranks that own them. The routing is a rendezvous on
+    the element id (one alltoallv each way), built once from the first
+    file's element map and reused for every file with the same map, so the
+    per-file cost is one contiguous read and one alltoallv.
+
+    read() returns (n_local_elements * Np, ncomp) float64 node data in
+    local element order, element-major -- the layout of the graph nodes.
+    """
+
+    def __init__(self, comm, element_ids, np_pts, fld_path):
+        self.comm = comm
+        self.element_ids = np.ascontiguousarray(element_ids, dtype=np.int64)
+        self.Np = int(np_pts)
+        self.routing = None
+        self.rec_map = None
+        self._build(fld_path)
+
+    def _build(self, fld_path):
+        comm = self.comm
+        rank, size = comm.Get_rank(), comm.Get_size()
+        hdr = FldHeader(fld_path)
+        if hdr.nxyz != self.Np:
+            raise ValueError(
+                f"{fld_path} has {hdr.nxyz} points per element, the graph "
+                f"has {self.Np}: the .f files must be written at the graph's "
+                "polynomial order (gnnPolynomialOrder = polynomialOrder)"
+            )
+        nel = hdr.nelo
+        self.n_elements_total = nel
+        n_owned = comm.allreduce(int(self.element_ids.size))
+        if n_owned != nel:
+            raise ValueError(
+                f"{fld_path} has {nel} elements, the graph has {n_owned}"
+            )
+        own = self.element_ids
+        bad = bool(own.size) and bool(own.min() < 0 or own.max() >= nel)
+        if comm.allreduce(int(bad)):  # collective: every rank raises
+            raise ValueError("graph element ids out of range of the .f file")
+
+        r0, r1 = rank * nel // size, (rank + 1) * nel // size
+        self.rec_range = (r0, r1)
+        self.rec_map = hdr.read_element_map(fld_path, r0, r1).astype(np.int64)
+        rec = self.rec_map - 1
+
+        def home(e):
+            return (e * size) // nel
+
+        lo = _block_lo(rank, nel, size)
+        n_home = _block_lo(rank + 1, nel, size) - lo
+
+        def to_home(eids, payload):
+            h = home(eids)
+            order = np.argsort(h, kind="stable")
+            sc = np.bincount(h, minlength=size).astype(np.int64)
+            rc = np.empty(size, dtype=np.int64)
+            comm.Alltoall(sc, rc)
+            out = [alltoallv(a[order], sc, rc, comm) for a in (eids, payload)]
+            return order, sc, rc, out[0], out[1]
+
+        # owners -> home: who holds each element, and where
+        _, _, rc, e_own, i_own = to_home(own, np.arange(own.size, dtype=np.int64))
+        k = e_own - lo
+        owner_rank = np.full(n_home, -1, dtype=np.int64)
+        owner_idx = np.full(n_home, -1, dtype=np.int64)
+        owner_rank[k] = np.repeat(np.arange(size, dtype=np.int64), rc)
+        owner_idx[k] = i_own
+        ok = np.bincount(k, minlength=n_home)
+        if comm.allreduce(int((ok != 1).sum())) != 0:
+            raise ValueError("graph element ids are not a permutation")
+
+        # readers -> home -> readers: destination of each file record
+        order, sc, rc, e_rec, _ = to_home(rec, np.zeros(rec.size, dtype=np.int64))
+        k = e_rec - lo
+        dest_r = alltoallv(owner_rank[k], rc, sc, comm)
+        dest_i = alltoallv(owner_idx[k], rc, sc, comm)
+        dest_rank = np.empty(rec.size, dtype=np.int64)
+        dest_idx = np.empty(rec.size, dtype=np.int64)
+        dest_rank[order] = dest_r
+        dest_idx[order] = dest_i
+
+        send_order = np.argsort(dest_rank, kind="stable")
+        scounts = np.bincount(dest_rank, minlength=size).astype(np.int64)
+        rcounts = np.empty(size, dtype=np.int64)
+        comm.Alltoall(scounts, rcounts)
+        recv_idx = alltoallv(dest_idx[send_order], scounts, rcounts, comm)
+        recv_order = np.argsort(recv_idx, kind="stable")
+        assert np.array_equal(
+            recv_idx[recv_order], np.arange(own.size, dtype=np.int64)
+        ), "fld routing did not deliver every local element exactly once"
+        self.routing = Routing(
+            Np=self.Np,
+            send_order=send_order,
+            scounts=scounts,
+            rcounts=rcounts,
+            recv_order=recv_order,
+        )
+
+    def has_field(self, path, name):
+        return any(code == name for code, _ in FldHeader(path).fields)
+
+    def read(self, path, name="U"):
+        """Field name of .f file path in this rank's element layout."""
+        hdr = FldHeader(path)
+        r0, r1 = self.rec_range
+        if hdr.nxyz != self.Np or hdr.nelo != self.n_elements_total:
+            raise ValueError(f"{path} does not match the mesh of the run")
+        same = np.array_equal(hdr.read_element_map(path, r0, r1), self.rec_map)
+        if not self.comm.allreduce(bool(same), op=_mpi_land()):
+            # another writer partition (e.g. a restart at another rank
+            # count): rebuild the routing from this file's map
+            self._build(path)
+        local = hdr.read_field(path, name, r0, r1)
+        return self.routing.route_node_array(local, self.comm)
+
+
 def write_fld(
     comm,
     filename,
@@ -275,6 +434,12 @@ def _mpi_min():
     from mpi4py import MPI
 
     return MPI.MIN
+
+
+def _mpi_land():
+    from mpi4py import MPI
+
+    return MPI.LAND
 
 
 def _mpi_max():

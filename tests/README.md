@@ -101,6 +101,17 @@ run it on its own with:
 ./run.sh -b -t unit
 ```
 
+The `ExtCylDGNOfflineFld` test runs a shortened `examples/ext_cyl_dgn` pipeline:
+nekRS on 4 ranks writes the graph and BC data (gnn plugin) and a few `.f`
+checkpoints, the trainer reads the velocity from the `.f` files and trains a small
+Dist-DGN model on 2 and 4 ranks against one target loss (the 2-rank case
+repartitions the graph in memory), and inference writes a sample as a Nek5000
+field file with its `.nek5000` metafile. Run it with:
+
+```sh
+./run.sh -b -t ext_cyl_dgn
+```
+
 ### Aurora
 
 We define two partitions for Aurora: `aurora:compute` and `aurora:login`. Below is

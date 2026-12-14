@@ -1,5 +1,3 @@
-//#include "udf.hpp"
-//#include "tavg.hpp"
 #include "gnn.hpp"
 
 #ifdef __okl__
@@ -8,13 +6,26 @@
 
 gnn_t* graph = nullptr;
 
+// Training snapshots are standard nekRS checkpoints (ext_cyl_3d0.f*, listed
+// by ext_cyl_3d.nek5000): one every snapshotInterval steps once the wake has
+// developed (step > snapshotStart). The first file also carries the mesh.
+// The trainer reads the velocity straight from them, matching elements to
+// the graph by global element id, so the files work at any training rank
+// count. Set both in [CASEDATA] of the .par file.
+int snapshotStart = 7000;
+int snapshotInterval = 100;
+
 void UDF_LoadKernels(occa::properties& kernelInfo)
 {
 }
 
 void UDF_Setup()
 {
-  // gnn plugin
+  platform->par->extract("casedata", "snapshotStart", snapshotStart);
+  platform->par->extract("casedata", "snapshotInterval", snapshotInterval);
+
+  // Graph, conditioning features and boundary-condition data for the
+  // trainer (gnn_outputs_poly_3/), written once at the nekRS partition.
   graph = new gnn_t(nrs);
   graph->gnnSetup();
   graph->gnnWrite();
@@ -22,30 +33,11 @@ void UDF_Setup()
 
 void UDF_ExecuteStep(double time, int tstep)
 {
-  // Write flow field
-  if (tstep%100==0 && tstep>7000) {
-    int rank, size;
-    MPI_Comm_rank(platform->comm.mpiComm, &rank);
-    MPI_Comm_size(platform->comm.mpiComm, &size);
-    dlong n_nodes = graph->mesh->Np * graph->mesh->Nelements;
-    std::string irank = "_rank_" + std::to_string(rank);
-    std::string nranks = "_size_" + std::to_string(size);
-    std::cout << "n_nodes: " << n_nodes << "\t fieldOffset: " << graph->fieldOffset << std::endl;
-
-    dfloat time_rounded = std::round(time * 10.0) / 10.0;
-    std::ostringstream outStream;
-    outStream << std::fixed << std::setprecision(1) << time_rounded;
-    std::string time_rounded_string = outStream.str();
-
-    int num_dim = 2;
-    dfloat *U = new dfloat[num_dim * graph->fieldOffset]();
-    graph->interpolateField(nrs, nrs->o_U, U, num_dim);
-    writeToFileBinaryF(graph->writePath + "/fld_u_time_" + time_rounded_string + irank + nranks + ".bin",
-                U, graph->fieldOffset, num_dim);
+  if (tstep > snapshotStart && tstep % snapshotInterval == 0) {
+    nrs->writeCheckpoint(time, tstep);
   }
 
-  if (nrs->lastStep)
-  {
+  if (nrs->lastStep) {
     delete graph;
   }
 }

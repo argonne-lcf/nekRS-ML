@@ -26,7 +26,6 @@ except ModuleNotFoundError as e:
 import utils
 from trainer import DGNTrainer
 from client import OnlineClient
-import postprocess
 import nek_io
 
 log = logging.getLogger(__name__)
@@ -118,7 +117,7 @@ def _load_validation_snapshots(trainer, data_dir: str):
     for path in files:
         # INVARIANT: validation snapshots are kept in PHYSICAL units (no
         # mean-subtract, no std-divide). They are compared against the
-        # un-scaled prediction in infer() and plotted directly. Do NOT add
+        # un-scaled prediction in infer(). Do NOT add
         # normalization here; the loader's contract is "raw on-disk values".
         data_x = trainer._load_snapshot(path, n_features)
         data_x = data_x[:N_gll, :]                    # drop any padding
@@ -190,59 +189,11 @@ def _best_match_metrics(
     return best_idx, float(mse[best_idx]), float(r2[best_idx])
 
 
-def gather_wrapper(temp: NDArray[np.float32]) -> NDArray[np.float32]:
-
-    temp_shape = temp.shape
-    n_cols = temp_shape[1]
-
-    # ~~~~ gather using mpi4py gatherv
-    # Step 1: Gather the sizes of each of the local arrays
-    local_size = np.array(
-        temp.size, dtype="int32"
-    )  # total elements = n_nodes_local * 3
-    all_sizes = None
-    if RANK == 0:
-        all_sizes = np.empty(SIZE, dtype="int32")
-    COMM.Gather(local_size, all_sizes, root=0)
-
-    # Step 2: compute displacements for Gatherv
-    if RANK == 0:
-        displacements = np.insert(np.cumsum(all_sizes[:-1]), 0, 0)
-    else:
-        displacements = None
-
-    # Step 3: Flatten the local array for sending
-    flat_temp = temp.flatten()
-
-    # Step 4: On root, prepare recv buffer
-    if RANK == 0:
-        total_size = np.sum(all_sizes)
-        recvbuf = np.empty(total_size, dtype=temp.dtype)
-    else:
-        recvbuf = None
-
-    # Perform the Gatherv operation, then reshape the buffer
-    COMM.Gatherv(
-        sendbuf=flat_temp,
-        recvbuf=(recvbuf, (all_sizes, displacements)) if RANK == 0 else None,
-        root=0,
-    )
-
-    gathered_array = None
-    if RANK == 0:
-        gathered_array = recvbuf.reshape(-1, 3)
-    COMM.Barrier()
-
-    return gathered_array
-
-
 def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
     """Generate samples of the velocity field"""
     trainer = DGNTrainer(cfg, client=client)
     trainer.writeGraphStatistics()
-    graph = trainer.data["graph"]
     stats = trainer.data["stats"]
-    pos = graph.pos_orig
     n_nodes_local = trainer.data_reduced.n_nodes_local.item()
 
     # Load validation snapshots once (graph-static across the sampling loop).
@@ -296,7 +247,6 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
         pred = pred * stats["x_std"] + stats["x_mean"]
 
         # Validation
-        best_idx = None
         if val_snapshots is not None:
             best_idx, mse, r2 = _best_match_metrics(
                 pred,
@@ -322,18 +272,6 @@ def infer(cfg: DictConfig, client: Optional[OnlineClient] = None) -> None:
             nek_writer.write(fname, pred, time=float(i + 1), step=i + 1)
             if RANK == 0:
                 log.info(f"Wrote Nek5000 field file {fname}")
-
-        # Postprocess the data
-        if cfg.postprocess:
-            pos_np = pos.to(torch.float32).numpy()
-            postprocess.plot_2d_field(COMM, pos_np, pred, f"pred_{i}.png")
-            if best_idx is not None:
-                postprocess.plot_2d_field(
-                    COMM,
-                    pos_np,
-                    val_snapshots[best_idx],
-                    f"val_best_match_{i}.png",
-                )
 
     # ParaView/VisIt metafile listing all samples as time steps
     if nek_writer is not None and RANK == 0 and cfg.num_gen_samples > 0:
