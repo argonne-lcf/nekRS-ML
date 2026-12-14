@@ -156,6 +156,8 @@ set(ENABLE_SMARTREDIS OFF CACHE BOOL "Enable SmartRedis support")
 set(SMARTREDIS_INSTALL_DIR "" CACHE STRING "SmartRedis install directory")
 set(NEKRS_BUILD_FLOAT ON CACHE BOOL "Build dfloat = float version")
 
+set(ENABLE_PARRSB_SHIM ON CACHE BOOL "Build the parRSB ctypes shim used by the Python repartition package")
+
 set(ENABLE_CPPTRACE OFF CACHE BOOL "Enable cpptrace for stack tracing")
 
 ###############################################################################
@@ -241,6 +243,7 @@ include(cmake/adios.cmake)
 if (ENABLE_ADIOS)
   add_adios()
 endif()
+set(CMAKE_BUILD_TYPE RelWithDebInfo)
 
 if (ENABLE_SMARTREDIS)
   find_library(SR_LIB smartredis PATHS ${SMARTREDIS_INSTALL_DIR}/lib NO_DEFAULT_PATH REQUIRED)
@@ -385,6 +388,19 @@ install(DIRECTORY src/nekInterface/ DESTINATION nekInterface REGEX "\.hpp$|\.cpp
 install(DIRECTORY 3rd_party/gnn/dist-gnn DESTINATION 3rd_party/gnn)
 install(DIRECTORY 3rd_party/gnn/sr-gnn DESTINATION 3rd_party/gnn)
 install(DIRECTORY 3rd_party/gnn/dist-dgn DESTINATION 3rd_party/gnn)
+install(DIRECTORY 3rd_party/gnn/repartition DESTINATION 3rd_party/gnn
+  PATTERN "libparrsb_shim.so" EXCLUDE)
+
+# The shim built by add_nek5000(), rather than any stale hand-built copy left
+# in the source tree by build_parrsb_shim.sh (excluded above). Installed next
+# to repartition/parrsb.py, which is where it looks first, and in lib/ so that
+# $NEKRS_HOME/lib resolves it when the package is imported from a source
+# checkout instead of from the install tree.
+if (TARGET parrsb_shim)
+  install(FILES $<TARGET_FILE:parrsb_shim> DESTINATION 3rd_party/gnn/repartition)
+  install(FILES $<TARGET_FILE:parrsb_shim> DESTINATION lib)
+endif()
+
 install(DIRECTORY 3rd_party/ensembleLauncher DESTINATION 3rd_party)
 install(DIRECTORY doc/ DESTINATION doc)
 
@@ -401,6 +417,11 @@ if (ENABLE_SMARTREDIS)
 
 install(DIRECTORY scripts/ DESTINATION bin
   FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+
+# Fix ADIOS2 CMake target files if ADIOS2 was built from source
+if (ENABLE_ADIOS AND ADIOS2_BUILT_FROM_SOURCE)
+  install(SCRIPT ${CMAKE_CURRENT_SOURCE_DIR}/cmake/fix_adios2_targets.cmake)
+endif()
 
 # Examples will follow a different policy -- only copy if source tree is newer than install tree
 file(GLOB_RECURSE EXAMPLE_FILES ${CMAKE_CURRENT_SOURCE_DIR}/examples/*)

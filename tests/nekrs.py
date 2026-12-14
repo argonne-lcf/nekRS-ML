@@ -180,7 +180,7 @@ class NekRSMLTest(RunOnlyTest):
         self.ml_args = init_missing_args(args)
 
         # Initialize reframe fields.
-        self.descr = f"NekRS-ML {self.ml_args['test_type']} test"
+        self.descr = f"NekRS-ML {self.test_type} test"
         self.maintainers = ["tratnayaka@anl.gov", "kris.rowe@anl.gov"]
         self.tags = {"all", self.model, self.case, self.time_dependency}
         self.readonly_files = [f"{self.case}.re2"]
@@ -192,6 +192,10 @@ class NekRSMLTest(RunOnlyTest):
     @property
     def case_dir(self):
         return self.ml_args["directory"]
+
+    @property
+    def test_type(self):
+        return self.ml_args["test_type"]
 
     @property
     def time_dependency(self):
@@ -248,12 +252,25 @@ class NekRSMLTest(RunOnlyTest):
     def sim_order(self):
         return self.order("polynomialOrder")
 
+    # How the allocation is divided between the simulation and the ML trainer
+    # depends on the deployment:
+    #   offline    the two run as separate, sequential steps, so each one gets
+    #              the whole allocation.
+    #   colocated  the two run concurrently on the same nodes, so every node's
+    #              ranks are split between them.
+    #   clustered  the two run concurrently on disjoint nodes, so each one takes
+    #              all the ranks of the nodes it is given.
+
     @property
     def ml_rpn(self):
-        return int(self.rpn / 2) if self.deployment == "colocated" else self.rpn
+        if self.deployment == "colocated":
+            return int(self.rpn / 2)
+        return self.rpn
 
     @property
     def sim_rpn(self):
+        if self.deployment == "offline":
+            return self.rpn
         return self.rpn - self.ml_rpn
 
     @property
@@ -262,15 +279,15 @@ class NekRSMLTest(RunOnlyTest):
 
     @property
     def ml_nn(self):
-        return self.nn if self.deployment == "colocated" else int(self.nn / 2)
+        if self.deployment == "clustered":
+            return int(self.nn / 2)
+        return self.nn
 
     @property
     def sim_nn(self):
-        return (
-            self.nn
-            if self.deployment == "colocated"
-            else (self.nn - self.ml_nn)
-        )
+        if self.deployment in ("offline", "colocated"):
+            return self.nn
+        return self.nn - self.ml_nn
 
     @property
     def db_nn(self):
@@ -334,6 +351,26 @@ class NekRSMLTest(RunOnlyTest):
             "NEKRS_HOME": self.nekrs_home,
         }
 
+    def adios2_pythonpath_cmds(self):
+        """Put the ADIOS2 Python bindings shipped by the build on the path.
+
+        The bindings are installed under NEKRS_HOME/lib/python<X.Y>/
+        site-packages, which nothing else adds -- not the frameworks
+        module, and not the venv setup_case builds. Any test whose
+        Python side touches ADIOS2 needs this, whether that is the
+        trainer (AdiosSource) or repartition.cli; without it the import
+        in repartition.sources.open_bp_read raises ModuleNotFoundError.
+
+        The interpreter version is resolved at job time rather than
+        here: the version that matters is the one the venv activated a
+        few commands earlier, not whichever ReFrame happens to run on.
+        """
+        return [
+            "py_version=`python --version`",
+            "parsed_version=$(echo ${py_version#Python } | awk -F. '{print $1\".\"$2}')",
+            "export PYTHONPATH=$PYTHONPATH:${NEKRS_HOME}/lib/python${parsed_version}/site-packages",
+        ]
+
     def set_launcher_options(self, nn=None, rpn=None):
         cpu_bind_list = self.current_partition.extras["cpu_bind_list"]
         rpn_ = rpn if rpn is not None else self.num_tasks_per_node
@@ -344,8 +381,24 @@ class NekRSMLTest(RunOnlyTest):
             f"--cpu-bind=list:{cpu_bind_list}",
         ]
 
+    def validate_deployment(self):
+        # For a colocated deployment the simulation and the ML trainer share the
+        # same node, so the node's ranks are split between them (ml_rpn = rpn//2).
+        # With rpn=1 this leaves zero ranks for the trainer (mlprocs=0), which
+        # launches the train step with an empty 'mpiexec --np --ppn ...' and
+        # fails. Fail fast here with a clear message instead.
+        if self.deployment == "colocated":
+            if self.ml_rpn < 1 or self.sim_rpn < 1:
+                raise ValueError(
+                    f"Colocated deployment requires at least 2 ranks per node "
+                    f"(got rpn={self.rpn}): the simulation and the ML trainer "
+                    f"share a node, giving sim_rpn={self.sim_rpn} and "
+                    f"ml_rpn={self.ml_rpn}. Both must be >= 1."
+                )
+
     @run_before("run")
     def setup_run(self):
+        self.validate_deployment()
         self.set_environment()
         self.set_launcher_options()
 
@@ -469,16 +522,19 @@ class NekRSMLOfflineTest(NekRSMLTest):
         return cmds
 
     def generate_sr_gnn_data_cmd(self):
-        return lst2cmd([
-            "python",
-            os.path.join(self.gnn_dir, "nek_to_pt.py"),
-            f"--case_path {self.stagedir}",
-            "--target_snap_list ${target_list}",
-            "--input_snap_list ${input_list}",
-            f"--target_poly_order {self.sim_order}",
-            f"--input_poly_order {self.gnn_order}",
-            f"--n_element_neighbors {self.ml_args['n_element_neighbors']}",
-        ])
+        return lst2cmd(
+            self.mpiexec
+            + [
+                "python",
+                os.path.join(self.gnn_dir, "nek_to_pt.py"),
+                f"--case_path {self.stagedir}",
+                "--target_snap_list ${target_list}",
+                "--input_snap_list ${input_list}",
+                f"--target_poly_order {self.sim_order}",
+                f"--input_poly_order {self.gnn_order}",
+                f"--n_element_neighbors {self.ml_args['n_element_neighbors']}",
+            ]
+        )
 
     def set_prerun_cmds(self):
         self.prerun_cmds += [
@@ -488,13 +544,13 @@ class NekRSMLOfflineTest(NekRSMLTest):
             self.nekrs_cmd(),
         ]
 
-        if self.ml_args["model"] == "dist-gnn":
+        if self.model == "dist-gnn":
             self.prerun_cmds += [
                 self.check_halo_info_cmd(),
                 self.check_input_files_cmd(),
                 *self.check_traj_cmd(),
             ]
-        elif self.ml_args["model"] == "sr-gnn":
+        elif self.model == "sr-gnn":
             self.prerun_cmds += [
                 self.set_sr_gnn_target_and_input_list(),
                 self.generate_sr_gnn_data_cmd(),
@@ -509,7 +565,7 @@ class NekRSMLOfflineTest(NekRSMLTest):
         args = self.ml_args
         if args["model"] == "dist-gnn":
             self.executable_opts = [
-                "halo_swap_mode=all_to_all_opt",
+                "halo_swap_mode=send_recv",
                 "layer_norm=True",
                 f"gnn_outputs_path={self.gnn_output_dir}",
                 f"traj_data_path={self.traj_dir}",
@@ -527,25 +583,28 @@ class NekRSMLOfflineTest(NekRSMLTest):
             ]
 
     def set_postrun_cmds(self):
-        if self.ml_args["model"] != "sr-gnn":
+        if self.model != "sr-gnn":
             return
 
         self.postrun_cmds += [
             "export model=${PWD}/`ls saved_models/*.tar`",
-            lst2cmd([
-                "python",
-                os.path.join(self.gnn_dir, "postprocess.py"),
-                "--model_path ${model}",
-                f"--case_path {self.stagedir}",
-                f"--output_name {self.case}",
-                f"--target_snap_list",
-                f"{self.case}_p{self.sim_order * 10}.f00000",
-                f"--input_snap_list",
-                f"{self.case}_p{self.gnn_order * 10}.f00000",
-                f"--target_poly_order {self.sim_order}",
-                f"--input_poly_order {self.gnn_order}",
-                f"--n_element_neighbors {self.ml_args['n_element_neighbors']}",
-            ]),
+            lst2cmd(
+                self.mpiexec
+                + [
+                    "python",
+                    os.path.join(self.gnn_dir, "postprocess.py"),
+                    "--model_path ${model}",
+                    f"--case_path {self.stagedir}",
+                    f"--output_name {self.case}",
+                    f"--target_snap_list",
+                    f"{self.case}_p{self.sim_order * 10}.f00000",
+                    f"--input_snap_list",
+                    f"{self.case}_p{self.gnn_order * 10}.f00000",
+                    f"--target_poly_order {self.sim_order}",
+                    f"--input_poly_order {self.gnn_order}",
+                    f"--n_element_neighbors {self.ml_args['n_element_neighbors']}",
+                ]
+            ),
         ]
 
     @run_before("run")
@@ -561,7 +620,7 @@ class NekRSMLOfflineTest(NekRSMLTest):
 
         pattern = (
             r"Total training time: \S+ seconds"
-            if self.ml_args["model"] == "sr-gnn"
+            if self.model == "sr-gnn"
             else r"SUCCESS! GNN training validated!"
         )
         gnn_ok = sn.assert_found(
@@ -576,11 +635,269 @@ class NekRSMLOfflineTest(NekRSMLTest):
                 self.stdout,
                 msg="GNN validation failed (inference).",
             )
-            if self.ml_args["model"] == "sr-gnn"
+            if self.model == "sr-gnn"
             else True
         )
 
         return nekrs_ok and gnn_ok and inference_ok
+
+
+class NekRSMLOfflineRepartTest(NekRSMLOfflineTest):
+    """Offline dist-gnn training on repartitioned nekRS output.
+
+    nekRS runs at its own, fixed rank count (nekrs_ranks) and the
+    repartition package (3rd_party/gnn/repartition) redistributes the
+    graph and the training data written by the gnn plugin to the test's
+    rank count before training. Running the test at different rpn values
+    against the same target_loss checks that the loss is independent of
+    the partitioning. See NekRSMLOfflineFldTest for the variant that
+    reconstructs everything from a .f checkpoint alone.
+    """
+
+    def __init__(self, **kwargs):
+        self.nekrs_ranks = kwargs.pop("nekrs_ranks", 2)
+        self.repartition_method = kwargs.pop("repartition_method", "parrsb")
+        super().__init__(**kwargs)
+
+    @property
+    def repart_graph_dir(self):
+        return os.path.join(self.stagedir, "gnn_repartitioned")
+
+    @property
+    def repartition_pkg_root(self):
+        return os.path.join(self.nekrs_home, "3rd_party", "gnn")
+
+    def repartition_cli_opts(self):
+        return [
+            "--src-dir",
+            self.gnn_output_dir,
+            "--fld",
+        ]
+
+    def mpiexec_n(self, nranks, rpn):
+        """Launcher prefix for a rank count independent of the test's."""
+        cpu_bind_list = self.current_partition.extras["cpu_bind_list"]
+        return self.job.launcher.command(self.job) + [
+            f"-np {nranks}",
+            f"-ppn {rpn}",
+            f"--cpu-bind=list:{cpu_bind_list}",
+            "--",
+        ]
+
+    def nekrs_cmd_n(self, nranks, rpn, extra_args=[]):
+        return lst2cmd(
+            self.mpiexec_n(nranks, rpn)
+            + self.nekrs_exec_cmd
+            + self.nekrs_exec_opts
+            + extra_args
+        )
+
+    def repartition_cmd(self):
+        return lst2cmd(
+            self.mpiexec
+            + [
+                "python",
+                "-m",
+                "repartition.cli",
+                "--out-dir",
+                self.repart_graph_dir,
+                "--method",
+                self.repartition_method,
+            ]
+            + self.repartition_cli_opts()
+        )
+
+    def parrsb_shim_cmds(self):
+        """Build the parRSB ctypes shim into the stage dir.
+
+        The shim source and build script are installed with the
+        repartition package; libparRSB.a/libgs.a come from NEKRS_HOME.
+        Building into the stage dir keeps the (possibly shared,
+        read-only) install tree untouched; PARRSB_SHIM_LIB makes
+        repartition.parrsb pick the result up.
+        """
+        script = os.path.join(
+            self.repartition_pkg_root, "repartition", "build_parrsb_shim.sh"
+        )
+        lib = os.path.join(self.stagedir, "libparrsb_shim.so")
+        return [
+            lst2cmd([
+                f"NEKRS_HOME={self.nekrs_home}",
+                "bash",
+                script,
+                self.stagedir,
+            ]),
+            f"export PARRSB_SHIM_LIB={lib}",
+        ]
+
+    def set_prerun_cmds(self):
+        nekrs_rpn = min(
+            self.nekrs_ranks,
+            self.current_partition.extras["ranks_per_node"],
+        )
+        self.prerun_cmds += [
+            self.setup_cmd(),
+            self.source_cmd(),
+            f"export PYTHONPATH={self.repartition_pkg_root}:$PYTHONPATH",
+            # Both routes out of this class reach ADIOS2: the .bp subclasses
+            # hand graph.bp straight to the trainer's AdiosSource, and
+            # repartition.cli imports adios2 to convert it. Neither the
+            # frameworks module nor the venv puts the bindings on the path.
+            *self.adios2_pythonpath_cmds(),
+        ]
+        if self.repartition_method == "parrsb":
+            self.prerun_cmds += self.parrsb_shim_cmds()
+        self.prerun_cmds += [
+            self.nekrs_cmd_n(
+                self.nekrs_ranks,
+                nekrs_rpn,
+                extra_args=[f"--build-only {self.nekrs_ranks}"],
+            ),
+            self.nekrs_cmd_n(self.nekrs_ranks, nekrs_rpn),
+            self.repartition_cmd(),
+        ]
+
+    def set_executable_options(self):
+        self.executable = lst2cmd([
+            "python",
+            os.path.join(self.gnn_dir, "main.py"),
+        ])
+
+        args = self.ml_args
+        self.executable_opts = [
+            "halo_swap_mode=send_recv",
+            "layer_norm=True",
+            f"gnn_outputs_path={self.repart_graph_dir}",
+            f"target_loss={args['target_loss']}",
+            f"time_dependency={args['time_dependency']}",
+        ]
+        self.executable_opts += list(args.get("extra_opts", []))
+
+
+class NekRSMLOfflineFldTest(NekRSMLOfflineRepartTest):
+    """Offline dist-gnn training through .f checkpoint files only.
+
+    nekRS writes a single .f checkpoint at its own, fixed rank count
+    (nekrs_ranks) and produces no gnn_outputs or trajectory files; the
+    repartition package reconstructs the graph (coordinate coincidence
+    with periodic folding) and the training data from that file at the
+    test's rank count. Running the test at different rpn values against
+    the same target_loss checks that the loss is independent of both the
+    reconstruction and the partitioning.
+    """
+
+    def __init__(self, **kwargs):
+        self.periodic = kwargs.pop("periodic", "xyz")
+        super().__init__(**kwargs)
+
+    @property
+    def repart_graph_dir(self):
+        return os.path.join(self.stagedir, "gnn_from_fld")
+
+    def repartition_cli_opts(self):
+        return [
+            "--fld-mesh",
+            f"{self.case}0.f00000",
+            "--periodic",
+            self.periodic,
+        ]
+
+
+class NekRSMLOfflineTrajBpTest(NekRSMLOfflineRepartTest):
+    """Offline dist-gnn trajectory training straight from ADIOS2 BP5.
+
+    nekRS runs at its own, fixed rank count (nekrs_ranks) and writes the
+    graph to graph.bp and the trajectory to a multi-step trainingData.bp
+    (one ADIOS step per snapshot) instead of the one-file-per-rank
+    binaries used by NekRSMLOfflineTest. The trainer is handed those two
+    .bp paths directly: it selects AdiosSource on the .bp suffix,
+    repartitions the graph onto the test's rank count in memory and
+    builds the trajectory pairs by walking the ADIOS steps, so there is
+    no repartition.cli pre-pass and no intermediate .bin tree.
+
+    Running the test at rpn == nekrs_ranks and rpn != nekrs_ranks against
+    the same target_loss checks that the loss is independent of the
+    partitioning. See NekRSMLOfflineTrajBpCliTest for the variant that
+    goes through repartition.cli instead.
+    """
+
+    @property
+    def graph_bp(self):
+        return os.path.join(self.stagedir, "graph.bp")
+
+    @property
+    def train_bp(self):
+        return os.path.join(self.stagedir, "trainingData.bp")
+
+    def set_prerun_cmds(self):
+        """The base prerun without its trailing repartition_cmd().
+
+        This flavour has nothing to convert -- the trainer reads the two
+        .bp files itself -- but everything before that step (setup,
+        PYTHONPATH, the parRSB shim, the nekRS build and run) is still
+        needed, so take the base list and drop its last entry rather than
+        restating it here.
+        """
+        before = len(self.prerun_cmds)
+        super().set_prerun_cmds()
+        assert len(self.prerun_cmds) > before, "base added no commands"
+        # Match on the module name, not on the regenerated command string:
+        # the check should survive a change in how mpiexec is spelled and
+        # only fire if the base stops ending with the conversion step.
+        assert "repartition.cli" in self.prerun_cmds[-1], (
+            "expected NekRSMLOfflineRepartTest.set_prerun_cmds to end with "
+            f"the repartition step, found: {self.prerun_cmds[-1]}"
+        )
+        del self.prerun_cmds[-1]
+
+    @property
+    def repart_graph_dir(self):
+        # The base passes this as gnn_outputs_path; handing it the .bp
+        # file is what selects the trainer's ADIOS2 path.
+        return self.graph_bp
+
+    def set_executable_options(self):
+        super().set_executable_options()
+        self.executable_opts.append(f"traj_data_path={self.train_bp}")
+
+
+class NekRSMLOfflineTrajBpCliTest(NekRSMLOfflineTrajBpTest):
+    """The same BP5 trajectory case, materialized by repartition.cli.
+
+    Converts graph.bp and trainingData.bp into a POSIX gnn_outputs tree
+    at the test's rank count and trains from that, exercising the CLI
+    reader and the .bin trainer path. It shares nekRS's side and its
+    target_loss with NekRSMLOfflineTrajBpTest, so running both checks
+    that the in-memory and materialized routes agree.
+    """
+
+    @property
+    def repart_graph_dir(self):
+        return os.path.join(self.stagedir, "gnn_from_bp")
+
+    @property
+    def repart_traj_dir(self):
+        return os.path.join(self.stagedir, "traj_from_bp")
+
+    def repartition_cli_opts(self):
+        return [
+            "--graph-bp",
+            self.graph_bp,
+            "--train-bp",
+            self.train_bp,
+            "--train-bp-mode",
+            "traj",
+            "--traj-out",
+            self.repart_traj_dir,
+        ]
+
+    def set_prerun_cmds(self):
+        # Restore the repartition step the in-memory parent removes.
+        NekRSMLOfflineRepartTest.set_prerun_cmds(self)
+
+    def set_executable_options(self):
+        NekRSMLOfflineRepartTest.set_executable_options(self)
+        self.executable_opts.append(f"traj_data_path={self.repart_traj_dir}")
 
 
 class NekRSMLOnlineTest(NekRSMLTest):
@@ -605,15 +922,6 @@ class NekRSMLOnlineTest(NekRSMLTest):
             "export TORCH_PATH=$( python -c 'import torch; print(torch.__path__[0])' )",
             "export LD_LIBRARY_PATH=$TORCH_PATH/lib:$LD_LIBRARY_PATH",
             "export SR_SOCKET_TIMEOUT=10000",
-        ]
-
-    def setup_adios_env_vars(self):
-        return [
-            "py_version=`python --version`",
-            "parsed_version=$(echo ${py_version#Python } | awk -F. '{print $1\".\"$2}')",
-            "export PYTHONPATH=$PYTHONPATH:${NEKRS_HOME}/lib/python${parsed_version}/site-packages",
-            "export OMP_PROC_BIND=spread",
-            "export OMP_PLACES=threads",
         ]
 
     def create_traj_config(self):
@@ -685,7 +993,7 @@ class NekRSMLOnlineTest(NekRSMLTest):
 
             arg_str = (
                 "    arguments: "
-                '"halo_swap_mode=all_to_all_opt layer_norm=True online=True verbose=True '
+                '"halo_swap_mode=send_recv layer_norm=True online=True verbose=True '
                 f"consistency=True target_loss={self.target_loss} "
                 f"device_skip={self.sim_rpn} time_dependency={self.time_dependency} "
             )
@@ -715,7 +1023,9 @@ class NekRSMLOnlineTest(NekRSMLTest):
             ),
             self.source_cmd(),
             *self.setup_torch_env_vars(),
-            *self.setup_adios_env_vars(),
+            *self.adios2_pythonpath_cmds(),
+            "export OMP_PROC_BIND=spread",
+            "export OMP_PLACES=threads",
             lst2cmd([
                 "cp",
                 f"{self.config_yaml}.reframe",

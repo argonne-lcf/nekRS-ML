@@ -57,8 +57,10 @@ echo "python gen_ensemble_inputs.py ${case} --hillScale 0.8,1.2,${nodes} --ppn $
 
 echo -e "\n# Launch the ensemble via the EnsembleLauncher CLI" >>$RFILE
 echo "echo -e \"\\n\\nStarting ensemble on ${nodes} nodes ...\"" >> $RFILE
+echo "echo \"Check run logs in ./run_dir/hillScale_*\"" >> $RFILE
 echo "el start ./run_dir/config.json \\" >> $RFILE
 echo "    --system-config-file   ./run_dir/system_config.json \\" >> $RFILE
 echo "    --launcher-config-file ./run_dir/launcher_config.json" >> $RFILE
+echo "echo \"Done\"" >> $RFILE
 
 chmod u+x $RFILE

@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from typing import Optional, Union, Tuple
 import logging
@@ -14,7 +15,7 @@ except ModuleNotFoundError:
 
 # Import ADIOS2
 try:
-    from adios2 import Stream, Adios
+    from adios2 import Stream, Adios, bindings
 except ModuleNotFoundError:
     pass
 
@@ -35,6 +36,9 @@ class OnlineClient:
 
         # Initialize timers
         self.timers = self.setup_timers()
+
+        # Initialize read time
+        self.read_time = 0.0
 
         # Initialize the client backend
         clients = ["smartredis", "adios"]
@@ -66,24 +70,56 @@ class OnlineClient:
         elif self.backend == "adios":
             self.engine = cfg.client.adios_engine
             self.transport = cfg.client.adios_transport
-            adios = Adios(self.comm)
-            self.client = adios.declare_io("streamIO")
+            self.adios = Adios(self.comm)
+            self._bp_io_counter = 0
+            self.client = self.adios.declare_io("streamIO")
             self.client.set_engine(self.engine)
             parameters = {
                 "DataTransport": self.transport,  # options: MPI, WAN, UCX, RDMA
                 "OpenTimeoutSecs": "600",  # number of seconds writer waits on Open() for reader
                 "AlwaysProvideLatestTimestep": "False",  # True means reader will see only the newest available step
+                # Use epoll, not SST's hardcoded "select", for the EVPath control
+                # plane: select() breaks on fds >= FD_SETSIZE (1024, not raisable)
+                # at large node counts. Must match the writer
+                # (src/plugins/adiosStreamer.cpp).
+                "ControlModule": "epoll",
             }
             self.client.set_parameters(parameters)
             self.solutionStream = None
+        # set by get_graph_data_from_stream
+        self.graph_source = None
+        self.repart = None
+        self.N_list = None
+        self.num_edges_list = None
+        self.fieldOffset_list = None
         self.timers["init"].append(perf_counter() - tic)
 
+    def _create_bp_io(self) -> "IO":
+        """Create a uniquely-named IO configured for BP5 file access.
+
+        The path-based Stream(path, mode, comm) constructor defaults to
+        engine type 'File', which is no longer registered in newer ADIOS2
+        builds.  This helper creates an IO with engine explicitly set to
+        'BP5' so it can be passed to the IO-based Stream constructor.
+        """
+        self._bp_io_counter += 1
+        io = self.adios.declare_io(f"bp_io_{self._bp_io_counter}")
+        io.set_engine("BP5")
+        return io
+
     def file_exists(self, file_name: str) -> bool:
-        """Check if a file (or key) exists"""
+        """Check if a file (or key) exists.
+
+        Only smartredis has a key namespace to interrogate; the ADIOS path
+        publishes graph and solution data as named variables inside known
+        files, never as free-standing per-rank keys, so the answer there is
+        always False (callers then compute the quantity themselves).
+        """
         tic = perf_counter()
         if self.backend == "smartredis":
             return self.client.key_exists(file_name)
         self.timers["meta_data"].append(perf_counter() - tic)
+        return False
 
     def get_array(self, file_name) -> np.ndarray:
         """Get an array frpm staging area / simulation"""
@@ -103,7 +139,7 @@ class OnlineClient:
                 array = file_name.get_tensor("data")
         if self.backend == "adios":
             var_name = file_name.split(".")[0]
-            with Stream(file_name, "r", self.comm) as stream:
+            with Stream(self._create_bp_io(), file_name, "r") as stream:
                 stream.begin_step()
                 arr = stream.inquire_variable(var_name)
                 shape = arr.shape()
@@ -116,10 +152,60 @@ class OnlineClient:
         self.timers["data"].append(perf_counter() - tic)
         return array
 
-    def put_array(self, file_name: str, array: np.ndarray) -> None:
-        """Put/send an array to staging area / simulation"""
+    def put_array(
+        self,
+        file_name: str,
+        array: np.ndarray,
+        global_ids: Optional[np.ndarray] = None,
+    ) -> None:
+        """Put/send an array to staging area / simulation.
+
+        Under adios the array is written as one global BP array over the
+        whole reader communicator, not one file per rank: the per-rank
+        _rank_R_size_S suffix is stripped from file_name and the blocks are
+        concatenated in rank order. Layout is component-major with no
+        alignStride padding, matching the nekRS-facing convention of
+        in_u/out_u (but unpadded, since the reader has no fieldOffset).
+
+        global_ids, when given, is written alongside as <var>_global_ids so
+        a consumer can scatter the result back onto the simulation mesh
+        without knowing how many ranks produced it -- necessary as soon as
+        the ML rank count is decoupled from the nekRS rank count.
+        """
         if self.backend == "smartredis":
             self.client.put_tensor(file_name, array)
+        elif self.backend == "adios":
+            tic = perf_counter()
+            var = re.sub(r"_rank_\d+_size_\d+$", "", file_name)
+            arr = np.ascontiguousarray(array)
+            if arr.ndim == 1:
+                arr = arr.reshape(-1, 1)
+            nloc, ncols = arr.shape
+            counts = self.comm.allgather(nloc)
+            start, total = sum(counts[: self.rank]), sum(counts)
+            with Stream(f"{var}.bp", "w", self.comm) as stream:
+                stream.begin_step()
+                stream.write(
+                    var,
+                    np.ascontiguousarray(arr.T).reshape(-1),
+                    [total * ncols],
+                    [start * ncols],
+                    [nloc * ncols],
+                )
+                if global_ids is not None:
+                    gid = np.ascontiguousarray(
+                        np.asarray(global_ids).reshape(-1), dtype=np.int64
+                    )
+                    if gid.size != nloc:
+                        raise ValueError(
+                            f"global_ids has {gid.size} entries but the "
+                            f"array has {nloc} rows"
+                        )
+                    stream.write(
+                        f"{var}_global_ids", gid, [total], [start], [nloc]
+                    )
+                stream.end_step()
+            self.timers["data"].append(perf_counter() - tic)
 
     def get_file_list(self, list_name: str) -> list:
         """Get the list of files to read"""
@@ -147,78 +233,186 @@ class OnlineClient:
         self.timers["meta_data"].append(perf_counter() - tic)
         return list_length
 
-    def get_graph_data_from_stream(self) -> dict:
-        """Get the entire set of graph datasets from a stream"""
+    def _import_repartition(self):
+        """The repartition package lives one level up so models can share it."""
+        pkg_parent = os.path.abspath(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+        )
+        if pkg_parent not in sys.path:
+            sys.path.insert(0, pkg_parent)
+        from repartition import AdiosSource, Repartitioner
+
+        return AdiosSource, Repartitioner
+
+    def _open_bp_read(self, path: str):
+        """Open a BP file for reading, tolerating a serial adios2 build."""
+        self._import_repartition()
+        from repartition import open_bp_read
+
+        return open_bp_read(path, self.comm)
+
+    def _wait_for_bp(self, path: str, timeout: float = 600.0):
+        """Block until nekRS has finished writing a BP file."""
+        if self.rank == 0:
+            log.info(f"Waiting for {path} ...")
+        tic = perf_counter()
+        while not os.path.exists(path):
+            if perf_counter() - tic > timeout:
+                raise TimeoutError(
+                    f"{path} did not appear within {timeout:.0f}s"
+                )
+            sleep(1)
+        self.comm.Barrier()
+
+    def get_graph_data_from_stream(self, method: str = "parrsb") -> dict:
+        """Get the entire set of graph datasets from a stream.
+
+        graph.bp is written by the nekRS ranks, so it has W writer blocks
+        while this communicator has self.size readers. When the two agree
+        each rank reads its own block directly (the original path). When
+        they differ the graph is repartitioned onto this communicator by
+        whole elements, which also fixes the routing used later for the
+        in_u/out_u solution stream.
+        """
         tic = perf_counter()
         graph_data = {}
         if self.backend == "adios":
-            while True:
-                if os.path.exists("./graph.bp"):
-                    sleep(1)
-                    break
-                else:
-                    sleep(2)
+            self._wait_for_bp("graph.bp")
+            AdiosSource, Repartitioner = self._import_repartition()
+            src = AdiosSource("graph.bp", comm=self.comm, timers=True)
+            self.graph_source = src
 
-            # with Stream(self.client, 'graphStream', 'r', self.comm) as stream:
-            with Stream("graph.bp", "r", self.comm) as stream:
-                stream.begin_step()
+            # writer-side per-block metadata, kept for the solution stream
+            self.N_list = [int(n) for n in src.n_per_src]
+            self.num_edges_list = [int(e) for e in src.num_edges_per_src]
+            self.fieldOffset_list = [int(f) for f in src.fo_per_src]
+            graph_data["Np"] = src.Np
 
-                graph_data["Np"] = int(stream.read("Np"))
-
-                arr = stream.inquire_variable("N")
-                N = stream.read("N", [self.rank], [1])
-                self.N_list = self.comm.allgather(N)
-
-                arr = stream.inquire_variable("num_edges")
-                num_edges = stream.read("num_edges", [self.rank], [1])
-                self.num_edges_list = self.comm.allgather(num_edges)
-
-                arr = stream.inquire_variable("pos_node")
-                count = N * 3
-                start = sum(self.N_list[: self.rank]) * 3
-                graph_data["pos"] = stream.read(
-                    "pos_node", [start], [count]
-                ).reshape((-1, 3), order="F")
-
-                arr = stream.inquire_variable("edge_index")
-                count = num_edges * 2
-                start = sum(self.num_edges_list[: self.rank]) * 2
-                graph_data["edge_index"] = (
-                    stream
-                    .read("edge_index", [start], [count])
-                    .reshape((-1, 2), order="F")
-                    .T
-                )
-
-                arr = stream.inquire_variable("global_ids")
-                count = N
-                start = sum(self.N_list[: self.rank])
-                graph_data["global_ids"] = stream.read(
-                    "global_ids", [start], [count]
-                )
-
-                arr = stream.inquire_variable("local_unique_mask")
-                count = N
-                start = sum(self.N_list[: self.rank])
-                graph_data["local_unique_mask"] = stream.read(
-                    "local_unique_mask", [start], [count]
-                )
-
-                arr = stream.inquire_variable("halo_unique_mask")
-                count = N
-                start = sum(self.N_list[: self.rank])
-                graph_data["halo_unique_mask"] = stream.read(
-                    "halo_unique_mask", [start], [count]
-                )
-
-                stream.end_step()
+            if src.src_size == self.size:
+                self.repart = None
+                ticc = perf_counter()
+                graph_data.update(self._read_own_graph_block(src))
+                self.comm.Barrier()
+                if self.rank == 0:
+                    log.info(f"Read graph.bp in {perf_counter() - ticc:.2f} s")
+            else:
+                if self.rank == 0:
+                    log.info(
+                        "Repartitioning online graph from %d nekRS ranks to "
+                        "%d ML ranks (method=%s)",
+                        src.src_size,
+                        self.size,
+                        method,
+                    )
+                self.repart = Repartitioner(src, self.comm, method=method)
+                ticc = perf_counter()
+                arrs = self.repart.graph_arrays()
+                self.comm.Barrier()
+                if self.rank == 0:
+                    log.info(
+                        f"Read and repartitioned graph.bp in {perf_counter() - ticc:.2f} s"
+                    )
+                graph_data["pos"] = arrs["pos"]
+                graph_data["global_ids"] = arrs["global_ids"].reshape(-1)
+                graph_data["local_unique_mask"] = arrs["local_unique_mask"]
+                graph_data["halo_unique_mask"] = arrs["halo_unique_mask"]
+                graph_data["edge_index"] = arrs["edge_index"].astype(np.int64).T
         self.timers["data"].append(perf_counter() - tic)
         return graph_data
+
+    def _read_own_graph_block(self, src) -> dict:
+        """Read writer block self.rank straight out of graph.bp (W == M).
+
+        Within a block pos_node and edge_index are component-major, hence
+        the order="F" reshapes; the masks and global_ids are plain per-node
+        scalars.
+        """
+        r = self.rank
+        n = self.N_list[r]
+        e = self.num_edges_list[r]
+        n_off = int(src.node_offsets[r])
+        e_off = int(src.edge_offsets[r])
+        out = {}
+        with self._open_bp_read("graph.bp") as stream:
+            stream.begin_step()
+            out["pos"] = stream.read("pos_node", [n_off * 3], [n * 3]).reshape(
+                (-1, 3), order="F"
+            )
+            out["edge_index"] = (
+                stream
+                .read("edge_index", [e_off * 2], [e * 2])
+                .reshape((-1, 2), order="F")
+                .T.astype(np.int64)
+            )
+            out["global_ids"] = stream.read("global_ids", [n_off], [n])
+            out["local_unique_mask"] = stream.read(
+                "local_unique_mask", [n_off], [n]
+            )
+            out["halo_unique_mask"] = stream.read(
+                "halo_unique_mask", [n_off], [n]
+            )
+            stream.end_step()
+        return out
+
+    def _read_own_field_block(
+        self, name: str, ncols: int, stream=None
+    ) -> np.ndarray:
+        """Read writer block self.rank of a node field."""
+        if stream is None:
+            stream = self.solutionStream
+        r = self.rank
+        n = self.N_list[r]
+        fo = self.fieldOffset_list[r]
+        base = sum(self.fieldOffset_list[:r]) * ncols
+        self.comm.Barrier()
+        tic = perf_counter()
+        tmp = stream.read(name, [base], [fo * ncols])
+        self.comm.Barrier()
+        self.read_time = perf_counter() - tic
+        return tmp.reshape((-1, ncols), order="F")[:n]
+
+    def get_checkpoint_from_file(
+        self,
+        path: str = "checkpoint.bp",
+        var: str = "checkpoint",
+        ncols: int = 3,
+    ) -> np.ndarray:
+        """Read the nekRS solution checkpoint onto this communicator.
+
+        checkpoint.bp has exactly the layout of the in_u/out_u solution
+        stream -- W component-major writer blocks of stride fieldOffset,
+        globally offset by the true per-writer scan of fieldOffset
+        (adiosStreamer.cpp:154-176, gnn.cpp:256-274) -- and it is written
+        from the coarse GNN mesh via graph->interpolateField, so its rows
+        correspond one-to-one with the graph.bp nodes.
+
+        That makes the size-agnostic read possible: the same element routing
+        that placed the graph on this rank places the checkpoint rows on it,
+        so inference can run at a rank count the writer never knew about.
+        The naive shape[0]/size split get_array() uses is component-blind and
+        padding-blind and cannot be used here.
+        """
+        if self.N_list is None:
+            raise RuntimeError(
+                "get_graph_data_from_stream() must run before "
+                f"reading {path}: its blocks are the writer's, whose sizes "
+                "only graph.bp announces"
+            )
+        self._wait_for_bp(path)
+        with self._open_bp_read(path) as stream:
+            stream.begin_step()
+            if self.repart is not None:
+                arr = self.repart.read_field((stream, var), ncols)
+            else:
+                arr = self._read_own_field_block(var, ncols, stream=stream)
+            stream.end_step()
+        return arr
 
     def get_train_data_from_stream(self) -> Tuple[np.ndarray, np.ndarray]:
         """Get the solution from a stream"""
         self.comm.Barrier()
         tic = perf_counter()
+        transfer_times = []
         if self.backend == "adios":
             if self.solutionStream is None:
                 if self.rank == 0:
@@ -226,32 +420,38 @@ class OnlineClient:
                 self.solutionStream = Stream(
                     self.client, "solutionStream", "r", self.comm
                 )
+            if self.N_list is None:
+                raise RuntimeError(
+                    "get_graph_data_from_stream() must run before "
+                    "get_train_data_from_stream(): the solution stream is "
+                    "laid out in the writer's blocks, whose sizes only "
+                    "graph.bp announces"
+                )
+
+            # Status options are: bindings.StepStatus.OtherError, bindings.StepStatus.NotReady, bindings.StepStatus.EndOfStream, bindings.StepStatus.OK
+            # status = self.solutionStream.step_status()
 
             self.solutionStream.begin_step()
 
-            arr = self.solutionStream.inquire_variable("out_u")
-            count = self.N_list[self.rank] * 3
-            start = sum(self.N_list[: self.rank]) * 3
             # stream.read() gets data now, Mode.Sync is default
             # see
             #   - https://github.com/ornladios/ADIOS2/blob/67f771b7a2f88ce59b6808cc4356159d86255f1d/python/adios2/stream.py#L331
             #   - https://github.com/ornladios/ADIOS2/blob/67f771b7a2f88ce59b6808cc4356159d86255f1d/python/adios2/engine.py#L123)
-            ticc = perf_counter()
-            outputs = self.solutionStream.read("out_u", [start], [count])
-            transfer_time = perf_counter() - ticc
-            outputs = outputs.reshape((-1, 3), order="F")
-
-            arr = self.solutionStream.inquire_variable("in_u")
-            count = self.N_list[self.rank] * 3
-            start = sum(self.N_list[: self.rank]) * 3
-            ticc = perf_counter()
-            inputs = self.solutionStream.read("in_u", [start], [count])
-            transfer_time += perf_counter() - ticc
-            inputs = inputs.reshape((-1, 3), order="F")
+            if self.repart is not None:
+                self.graph_source.attach_field_stream(self.solutionStream)
+                inputs = self.repart.read_field("in_u", ncols=3)
+                transfer_times.append(self.repart.field_time)
+                outputs = self.repart.read_field("out_u", ncols=3)
+                transfer_times.append(self.repart.field_time)
+            else:
+                inputs = self._read_own_field_block("in_u", 3)
+                transfer_times.append(self.read_time)
+                outputs = self._read_own_field_block("out_u", 3)
+                transfer_times.append(self.read_time)
 
             self.solutionStream.end_step()
         self.timers["data"].append(perf_counter() - tic)
-        return inputs, outputs, transfer_time
+        return inputs, outputs, transfer_times
 
     def stop_nekRS(self) -> None:
         """Communicate to nekRS to stop running and exit cleanly"""
@@ -265,12 +465,12 @@ class OnlineClient:
                 if self.rank == 0:
                     self.put_array("check-run", np.int32(np.array([MLrun])))
         elif self.backend == "adios":
+            # Communicate to nekRS to stop
+            with Stream(self._create_bp_io(), "check-run.bp", "w") as stream:
+                if self.rank == 0:
+                    stream.write("check-run", np.int32([MLrun]))
+
             # Close solution stream
             if self.solutionStream is not None:
                 self.solutionStream.close()
-
-            # Communicate to nekRS to stop
-            with Stream("check-run.bp", "w", self.comm) as stream:
-                if self.rank == 0:
-                    stream.write("check-run", np.int32([MLrun]))
         self.timers["meta_data"].append(perf_counter() - tic)

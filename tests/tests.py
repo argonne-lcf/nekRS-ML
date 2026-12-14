@@ -1,7 +1,11 @@
 import reframe as rfm
 import reframe.utility.sanity as sn
 from nekrs import (
+    NekRSMLOfflineFldTest,
+    NekRSMLOfflineRepartTest,
     NekRSMLOfflineTest,
+    NekRSMLOfflineTrajBpCliTest,
+    NekRSMLOfflineTrajBpTest,
     NekRSMLOnlineTest,
     EnsembleTest,
     DistDGNUnitTest,
@@ -19,7 +23,7 @@ TGV_TRANSFORM_OPTS = [
 @rfm.simple_test
 class TGVOffline(NekRSMLOfflineTest):
     num_nodes = parameter([1])
-    ranks_per_node = parameter([2])
+    ranks_per_node = parameter([1, 2, 4])
 
     def __init__(self):
         super().__init__(
@@ -53,6 +57,60 @@ class TGVOfflineCoarseMesh(NekRSMLOfflineTest):
 
 
 @rfm.simple_test
+class TGVOfflineRepart(NekRSMLOfflineRepartTest):
+    num_nodes = parameter([1])
+    # nekRS always runs on nekrs_ranks=2 and writes the usual gnn_outputs
+    # directory; the repartition CLI redistributes it to 2 and 4 ranks
+    # before training to check that the loss is independent of the rank
+    # count (rpn=4 exercises an actual 2 -> 4 repartitioning).
+    ranks_per_node = parameter([2, 4])
+    # rcb is pure Python; parrsb builds the C shim against the install's
+    # libparRSB.a/libgs.a in a prerun step (build_parrsb_shim.sh) and
+    # checks the topology-aware partitioner end to end. Same target_loss:
+    # the loss is independent of the partitioning method.
+    repart_method = parameter(["rcb", "parrsb"])
+
+    def __init__(self):
+        super().__init__(
+            case="tgv",
+            directory="tgv_gnn_offline",
+            nn=self.num_nodes,
+            rpn=self.ranks_per_node,
+            nekrs_ranks=2,
+            repartition_method=self.repart_method,
+            time_dependency="time_independent",
+            target_loss=2.7161e-04,
+            extra_opts=TGV_TRANSFORM_OPTS,
+        )
+        self.tags |= {"tgv_offline_repart"}
+
+
+@rfm.simple_test
+class TGVOfflineFld(NekRSMLOfflineFldTest):
+    num_nodes = parameter([1])
+    # nekRS always runs on nekrs_ranks=2 and writes only a .f checkpoint;
+    # the graph and training data are reconstructed from it at 2 and 4
+    # ranks to check that the loss is independent of the rank count
+    # (rpn=4 exercises an actual 2 -> 4 repartitioning). The partitioner
+    # is the default, parrsb; TGVOfflineRepart is where rcb is covered.
+    ranks_per_node = parameter([2, 4])
+
+    def __init__(self):
+        super().__init__(
+            case="tgv",
+            directory="tgv_gnn_offline_fld",
+            nn=self.num_nodes,
+            rpn=self.ranks_per_node,
+            nekrs_ranks=2,
+            periodic="xyz",
+            time_dependency="time_independent",
+            target_loss=2.7161e-04,
+            extra_opts=TGV_TRANSFORM_OPTS,
+        )
+        self.tags |= {"tgv_offline_fld"}
+
+
+@rfm.simple_test
 class TGVOfflineTraj(NekRSMLOfflineTest):
     num_nodes = parameter([1])
     # Run with 1, 2, and 4 ranks to check consistency of Dist-GNN model
@@ -69,6 +127,53 @@ class TGVOfflineTraj(NekRSMLOfflineTest):
             extra_opts=TGV_TRANSFORM_OPTS,
         )
         self.tags |= {"tgv_offline_traj"}
+
+
+@rfm.simple_test
+class TGVOfflineTrajBp(NekRSMLOfflineTrajBpTest):
+    num_nodes = parameter([1])
+    ranks_per_node = parameter([2, 4])
+
+    def __init__(self):
+        super().__init__(
+            case="tgv",
+            directory="tgv_gnn_offline_traj_adios",
+            nn=self.num_nodes,
+            rpn=self.ranks_per_node,
+            nekrs_ranks=2,
+            repartition_method="parrsb",
+            time_dependency="time_dependent",
+            target_loss=6.6139e-01,
+            extra_opts=TGV_TRANSFORM_OPTS,
+        )
+        self.tags |= {"tgv_offline_traj_bp"}
+
+
+@rfm.simple_test
+class TGVOfflineTrajBpCli(NekRSMLOfflineTrajBpCliTest):
+    """Same case as TGVOfflineTrajBp, but materialized by repartition.cli.
+
+    Same target_loss as the in-memory variant: the loss is independent of
+    both the partitioning and of whether the BP5 data reaches the trainer
+    directly or through a converted gnn_outputs tree.
+    """
+
+    num_nodes = parameter([1])
+    ranks_per_node = parameter([2, 4])
+
+    def __init__(self):
+        super().__init__(
+            case="tgv",
+            directory="tgv_gnn_offline_traj_adios",
+            nn=self.num_nodes,
+            rpn=self.ranks_per_node,
+            nekrs_ranks=2,
+            repartition_method="parrsb",
+            time_dependency="time_dependent",
+            target_loss=6.6139e-01,
+            extra_opts=TGV_TRANSFORM_OPTS,
+        )
+        self.tags |= {"tgv_offline_traj_bp_cli"}
 
 
 @rfm.simple_test
@@ -91,7 +196,7 @@ class TGVOfflineTrajGT(NekRSMLOfflineTest):
 
 
 @rfm.simple_test
-class TurbChannelOffline(NekRSMLOfflineTest):
+class TurbChannelSRGNN(NekRSMLOfflineTest):
     num_nodes = parameter([1])
     ranks_per_node = parameter([12])
 
@@ -107,13 +212,13 @@ class TurbChannelOffline(NekRSMLOfflineTest):
             n_messagePassing_layers=6,
             time_dependency="time_independent",
         )
-        self.tags |= {"turbchannel_offline"}
+        self.tags |= {"turbchannel_srgnn"}
 
 
 @rfm.simple_test
 class TGVOnline(NekRSMLOnlineTest):
     num_nodes = parameter([1])
-    ranks_per_node = parameter([4])
+    ranks_per_node = parameter([2, 4])
 
     def __init__(self):
         super().__init__(
@@ -132,7 +237,7 @@ class TGVOnline(NekRSMLOnlineTest):
 @rfm.simple_test
 class TGVOnlineTraj(NekRSMLOnlineTest):
     num_nodes = parameter([1])
-    ranks_per_node = parameter([8])
+    ranks_per_node = parameter([4])
 
     def __init__(self):
         super().__init__(
@@ -151,7 +256,7 @@ class TGVOnlineTraj(NekRSMLOnlineTest):
 @rfm.simple_test
 class TGVOnlineTrajAdios(NekRSMLOnlineTest):
     num_nodes = parameter([1])
-    ranks_per_node = parameter([8])
+    ranks_per_node = parameter([4])
 
     def __init__(self):
         super().__init__(

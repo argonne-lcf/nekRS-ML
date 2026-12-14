@@ -17,7 +17,7 @@ master_port: 2345
 device_skip: 0 # temporary workaround to skip GPU on a node
 
 # Modeling task
-model_task: "train"
+model_task: "train" # {train, inference}
 time_dependency: "time_independent" # {time_independent, time_dependent}
 input_fld_name: "u"
 output_fld_name: "p"
@@ -43,8 +43,8 @@ n_transformer_layers: 4
 num_heads: 4
 layer_norm: False
 
-# Halo swap mode 
-halo_swap_mode : none
+# Halo swap mode
+halo_swap_mode : send_recv # {none, all_to_all, all_to_all_opt, send_recv}
 
 # transform directions (enforces periodicity in graph)
 transform_x: false
@@ -57,9 +57,14 @@ target_loss: 0
 # plotting the connecivity (can take some time)
 plot_connectivity : False
 
-# specify path to gnn_outputs here (case directory)  
+# Paths to the graph and the training data. 
+# Two formats are accepted: POSIX gnn_outputs_poly_* and ADIOS2 BP5 .bp
 gnn_outputs_path: ${work_dir}/gnn_outputs_poly_7/
 traj_data_path: ${work_dir}/traj_poly_1/
+
+# Rrank count of the gnn_outputs .bin files (0 = current world size)
+gnn_outputs_size: 0
+repartition_method: "parrsb" # parrsb, rcb, block
 
 # Online training
 online: False
@@ -70,6 +75,8 @@ client:
     adios_engine: 'SST'
     adios_transport: 'WAN' # WAN, MPI, UCX, RDMA
 
+# Profiling
+mem_profile: False
 
 hydra:
   job:

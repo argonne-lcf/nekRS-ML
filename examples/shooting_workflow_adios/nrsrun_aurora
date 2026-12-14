@@ -15,6 +15,8 @@ set -e
 : ${SIM_CPU_BIND_LIST:="1:8:16:24:32:40:53:60:68:76:84:92"}
 : ${TRAIN_CPU_BIND_LIST:="1:8:16:24:32:40:53:60:68:76:84:92"}
 : ${INFERENCE_CPU_BIND_LIST:="1:8:16:24:32:40:53:60:68:76:84:92"}
+: ${INFER_NODES:=0}          # 0 => all nodes of the job
+: ${INFER_RANKS_PER_NODE:=12}
 : ${OCCA_DPCPP_COMPILER_FLAGS:="-O3 -fsycl -fsycl-targets=intel_gpu_pvc -ftarget-register-alloc-mode=pvc:auto -fma"}
 : ${ONEAPI_SDK:=""}
 : ${FRAMEWORKS_MODULE:="frameworks"}
@@ -24,8 +26,8 @@ set -e
 #--------------------------------------
 # Set variables based on deployment type
 if [ ${DEPLOYMENT} == "colocated"  ]; then
-  SIM_NODES=$nodes
-  TRAIN_NODES=$nodes
+  SIM_NODES=$2
+  TRAIN_NODES=$2
   SIM_RANKS_PER_NODE=6
   TRAIN_RANKS_PER_NODE=6
   DEVICE_SKIP=6
@@ -34,17 +36,46 @@ if [ ${DEPLOYMENT} == "colocated"  ]; then
 fi
 SIM_PROCS=$(( SIM_NODES * SIM_RANKS_PER_NODE ))
 TRAIN_PROCS=$(( TRAIN_NODES * TRAIN_RANKS_PER_NODE ))
+if [ ${INFER_NODES} -eq 0 ]; then
+  if [ ${DEPLOYMENT} == "colocated" ]; then
+    INFER_NODES=${TRAIN_NODES}
+  else
+    INFER_NODES=$(( SIM_NODES + TRAIN_NODES ))
+  fi
+fi
+INFER_PROCS=$(( INFER_NODES * INFER_RANKS_PER_NODE ))
 
 #--------------------------------------
 # Copy the .par file
 cp ${1}.par.safe ${1}.par
 
 #--------------------------------------
-# Update the .box file to increase the mesh size linearly with the number of nodes
-NZ=$(( 26*SIM_PROCS ))
-LZ=$(echo "3.141592653 * $SIM_PROCS" | bc -l)
+# Update the .box and .par files to grow the mesh linearly with the node count.
+# A perfect square of nodes (4, 16, 64, 256, 1024) splits evenly, GX = GZ, and the
+# aspect ratio of the domain is preserved exactly. Anything else splits as evenly 
+# as it can and lands within a factor of two of the original domain dimension ratio.
+# The odd factor goes to x. Domain lengths track the element counts
+# exactly, so dx and dz -- hence the resolution and Re_tau -- are identical at
+# every scale.
+NX0=42
+NZ_PER_RANK=26
+GZ=1
+for (( f=1; f*f<=SIM_NODES; f++ )); do
+  (( SIM_NODES % f == 0 )) && GZ=${f}
+done
+GX=$(( SIM_NODES / GZ ))
+NX=$(( NX0 * GX ))
+NZ=$(( NZ_PER_RANK * SIM_RANKS_PER_NODE * GZ ))
+LX=$(echo "6.283185307 * $GX" | bc -l)
+LZ=$(echo "3.141592653 * $SIM_RANKS_PER_NODE * $GZ" | bc -l)
+echo "Mesh: ${NX} x 18 x ${NZ} = $(( NX * 18 * NZ )) elements"
+echo "      growth ${SIM_NODES}x split as ${GX} in x, ${GZ} in z; box ${LX} x 2 x ${LZ}"
 cp ${1}.box.safe ${1}.box
+sed -i "s/NX/${NX}/g" ${1}.box
 sed -i "s/NZ/${NZ}/g" ${1}.box
+sed -i "s/LX/${LX}/g" ${1}.box
+sed -i "s/LZ/${LZ}/g" ${1}.box
+sed -i "s/LX/${LX}/g" ${1}.par
 sed -i "s/LZ/${LZ}/g" ${1}.par
 
 #--------------------------------------
@@ -70,19 +101,25 @@ chk_case $TOTAL_RANKS
 CFILE=config.yaml
 echo "# Workflow config" > $CFILE
 echo "scheduler: pbs" >> $CFILE
+echo "system: aurora" >> $CFILE
 echo "deployment: \"${DEPLOYMENT}\"" >> $CFILE
+echo "debug: false" >> $CFILE
 echo "" >> $CFILE
 echo "# Run config" >> $CFILE
 echo "run_args:" >> $CFILE
 echo "    nodes: ${qnodes}" >> $CFILE
 echo "    sim_nodes: ${SIM_NODES}" >> $CFILE
-echo "    ml_nodes: ${SIM_NODES}" >> $CFILE
+echo "    ml_nodes: ${TRAIN_NODES}" >> $CFILE
+echo "    infer_nodes: ${INFER_NODES}" >> $CFILE
 echo "    simprocs: ${SIM_PROCS}" >> $CFILE
 echo "    simprocs_pn: ${SIM_RANKS_PER_NODE}" >> $CFILE
+echo "    sim_cpu_bind: \"list:${SIM_CPU_BIND_LIST}\"" >> $CFILE
 echo "    mlprocs: ${TRAIN_PROCS}" >> $CFILE
 echo "    mlprocs_pn: ${TRAIN_RANKS_PER_NODE}" >> $CFILE
-echo "    sim_cpu_bind: \"list:${SIM_CPU_BIND_LIST}\"" >> $CFILE
 echo "    ml_cpu_bind: \"list:${TRAIN_CPU_BIND_LIST}\"" >> $CFILE
+echo "    inferprocs: ${INFER_PROCS}" >> $CFILE
+echo "    inferprocs_pn: ${INFER_RANKS_PER_NODE}" >> $CFILE
+echo "    infer_cpu_bind: \"list:${INFERENCE_CPU_BIND_LIST}\"" >> $CFILE
 echo "" >> $CFILE
 echo "# Simulation config" >> $CFILE
 echo "sim:" >> $CFILE
@@ -94,13 +131,13 @@ echo "# Trainer config" >> $CFILE
 echo "train:" >> $CFILE
 echo "    executable: \"${NEKRS_HOME}/3rd_party/gnn/dist-gnn/main.py\"" >> $CFILE
 echo "    affinity: \"\"" >> $CFILE
-echo "    arguments: \"device_skip=${DEVICE_SKIP} precision=bf16 phase1_steps=200 hidden_channels=256 n_mlp_hidden_layers=2 n_messagePassing_layers=8 halo_swap_mode=all_to_all_opt online=True client.backend=adios client.adios_transport=RDMA online_update_freq=20 time_dependency=time_dependent verbose=True transform_x=true transform_z=true\"" >> $CFILE
+echo "    arguments: \"device_skip=${DEVICE_SKIP} precision=bf16 phase1_steps=50 hidden_channels=256 n_mlp_hidden_layers=2 n_messagePassing_layers=8 halo_swap_mode=send_recv online=True client.backend=adios client.adios_transport=RDMA online_update_freq=10 time_dependency=time_dependent transform_x=true transform_z=true\"" >> $CFILE
 echo "" >> $CFILE
 echo "# Inference config" >> $CFILE
 echo "inference:" >> $CFILE
 echo "    executable: \"${NEKRS_HOME}/3rd_party/gnn/dist-gnn/inference.py\"" >> $CFILE
 echo "    affinity: \"\"" >> $CFILE
-echo "    arguments: \"model_task=inference rollout_steps=100 hidden_channels=256 n_mlp_hidden_layers=2 n_messagePassing_layers=8 halo_swap_mode=all_to_all_opt online=True client.backend=adios time_dependency=time_dependent verbose=True transform_x=true transform_z=true\"" >> $CFILE
+echo "    arguments: \"model_task=inference rollout_steps=50 hidden_channels=256 n_mlp_hidden_layers=2 n_messagePassing_layers=8 halo_swap_mode=send_recv online=True client.backend=adios time_dependency=time_dependent transform_x=true transform_z=true repartition_method=rcb\"" >> $CFILE
 
 #--------------------------------------
 # Update the .par file with the ML options
@@ -133,26 +170,58 @@ echo -e "\necho Jobid: \$PBS_JOBID" >>$RFILE
 echo "echo Running on host \`hostname\`" >>$RFILE
 echo "echo Running on nodes \`cat \$PBS_NODEFILE\`" >>$RFILE
 
+if ls $NEKRS_HOME/lib/libadios2*.so* 1> /dev/null 2>&1; then
+  ADIOS2_BUILD=NEKRS
+else
+  ADIOS2_BUILD=SYSTEM
+fi
 echo "module load ${FRAMEWORKS_MODULE}" >> $RFILE
+if [ ${ADIOS2_BUILD} == "SYSTEM" ]; then
+  echo "module load adios2/git.86a48b9-cpu" >> $RFILE
+fi
 echo "source ${VENV_PATH}" >> $RFILE
 echo "module list" >> $RFILE
 
-echo "export ZE_FLAT_DEVICE_HIERARCHY=FLAT" >> $RFILE
 echo -e "\nexport NEKRS_HOME=$NEKRS_HOME" >>$RFILE
 echo "export OCCA_DPCPP_COMPILER_FLAGS=\"$OCCA_DPCPP_COMPILER_FLAGS\"" >> $RFILE
-echo "export FI_CXI_RX_MATCH_MODE=hybrid" >> $RFILE # required by parRSB
+echo "export FI_CXI_RX_MATCH_MODE=hybrid # required by parRSB" >> $RFILE
+echo "export MPIR_CVAR_PROGRESS_TIMEOUT=0 # needed if long sync times between nekRS and dist-gnn" >> $RFILE
+echo "#export MPIR_CVAR_CH4_OFI_RNDV_PROTOCOL=direct # possible workaround to building FEM matrix crash with rcb partitioner" >> $RFILE
+echo "export UR_L0_USE_COPY_ENGINE=0 # temporary workaround waiting on bugfix in runtime" >> $RFILE
 
-# Temporary workaround while waiting on bugfix in runtime
-echo "export UR_L0_USE_COPY_ENGINE=0" >> $RFILE
+echo -e "\n# oneCCL env variables" >> $RFILE
+echo "export CCL_PROCESS_LAUNCHER=pmix" >> $RFILE
+echo "export CCL_ATL_TRANSPORT=mpi" >> $RFILE
+echo "export CCL_KVS_MODE=mpi" >> $RFILE
+echo "export CCL_ALLREDUCE_SCALEOUT=direct:0-1048576,rabenseifner:1048577-max" >> $RFILE
+echo "export CCL_BCAST=double_tree" >> $RFILE
+echo "export CCL_CONFIGURATION_PATH=\"\"" >> $RFILE
+echo "export CCL_CONFIGURATION=cpu_gpu_dpcpp" >> $RFILE
+echo "export CCL_KVS_CONNECTION_TIMEOUT=600" >> $RFILE
+echo "export CCL_ZE_CACHE_OPEN_IPC_HANDLES_THRESHOLD=1024" >> $RFILE
+echo "export CCL_KVS_USE_MPI_RANKS=1" >> $RFILE
+echo "export CCL_ENABLE_SYCL_KERNELS=1" >> $RFILE
+echo "export CCL_ALLTOALLV=topo" >> $RFILE
+echo "export CCL_ALLTOALLV_SCALEOUT=topo" >> $RFILE
+echo "export CCL_ALLTOALLV_MONOLITHIC_KERNEL=0" >> $RFILE
+echo "export CCL_LOG_LEVEL=error" >> $RFILE
 
-echo -e "\nexport CCL_ALLTOALLV_MONOLITHIC_KERNEL=0" >> $RFILE
+echo -e "\nulimit -c unlimited" >> $RFILE
 
-py_version=`python --version`
-parsed_version=$(echo ${py_version#Python } | awk -F. '{print $1"."$2}')
-echo -e "\nexport PYTHONPATH=\$PYTHONPATH:${NEKRS_HOME}/lib/python${parsed_version}/site-packages" >> $RFILE
+echo -e "\n# ADIOS2 setup" >> $RFILE
+if [ ${ADIOS2_BUILD} == "NEKRS" ]; then
+  py_version=`python --version`
+  parsed_version=$(echo ${py_version#Python } | awk -F. '{print $1"."$2}')
+  echo "export PYTHONPATH=\$PYTHONPATH:${NEKRS_HOME}/lib/python${parsed_version}/site-packages" >> $RFILE
+else
+  echo "export PYTHONPATH=/opt/aurora/25.190.0/frameworks/aurora_frameworks-2025.2.0/lib/python3.10/site-packages:\$PYTHONPATH" >> $RFILE
+  echo "export FABRIC_PROVIDER=cxi" >> $RFILE
+  echo "export FABRIC_IFACE=cxi0" >> $RFILE
+fi
 echo "export SstVerbose=1" >> $RFILE
 echo "export OMP_PROC_BIND=spread" >> $RFILE
 echo "export OMP_PLACES=threads" >> $RFILE
+echo "export CMControlModule=epoll" >> $RFILE
 echo "if ls *.sst 1> /dev/null 2>&1" >> $RFILE
 echo "then" >> $RFILE 
 echo "    echo Cleaning up old .sst files" >> $RFILE
@@ -165,11 +234,11 @@ echo "    rm -r ./*.bp" >> $RFILE
 echo "fi" >> $RFILE
 
 echo -e "\n# precompilation" >> $RFILE
-echo "if [ ! -d .cache ]; then" >> $RFILE
+echo "if [ -d .cache ]; then" >> $RFILE
 echo "  echo Cleaning up the cache" >> $RFILE
 echo "  rm -rf .cache" >> $RFILE
 echo "fi" >> $RFILE
-CMD_build="mpiexec -n ${RANKS_FOR_BUILD} -ppn ${RANKS_FOR_BUILD} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args --build-only ${RANKS_FOR_BUILD}"
+CMD_build="mpiexec -n ${RANKS_FOR_BUILD} -ppn ${RANKS_FOR_BUILD} --cpu-bind list:${SIM_CPU_BIND_LIST} -- $bin --setup ${case} --backend ${NEKRS_BACKEND}  $extra_args --build-only ${SIM_PROCS}"
 add_build_CMD "$RFILE" "$CMD_build" "$TOTAL_RANKS"
 
 echo -e "\n# actual run" >>$RFILE

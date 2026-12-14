@@ -91,34 +91,15 @@ gnn_t::gnn_t(nrs_t *nrs_, int poly_order, bool log_verbose)
     if (gnnMeshPOrder == nekMeshPOrder){
         mesh = nrs_->mesh;
     } else if (gnnMeshPOrder < nekMeshPOrder) {
-        if (rank == 0) std::cout << "Generating GNN mesh with polynomial degree ..." << gnnMeshPOrder << std::endl;
-        mesh = new mesh_t();
-        mesh->Nelements = nrs_->mesh->Nelements;
-        mesh->dim = nrs_->mesh->dim;
-        mesh->Nverts = nrs_->mesh->Nverts;
-        mesh->Nfaces = nrs_->mesh->Nfaces;
-        mesh->NfaceVertices = nrs_->mesh->NfaceVertices;
-        meshLoadReferenceNodesHex3D(mesh, gnnMeshPOrder, 0);
-        mesh->o_x = platform->device.malloc<dfloat>(mesh->Nlocal);
-        mesh->o_y = platform->device.malloc<dfloat>(mesh->Nlocal);
-        mesh->o_z = platform->device.malloc<dfloat>(mesh->Nlocal);
-        nrs_->mesh->interpolate(nrs_->mesh->o_x, mesh, mesh->o_x);
-        nrs_->mesh->interpolate(nrs_->mesh->o_y, mesh, mesh->o_y);
-        nrs_->mesh->interpolate(nrs_->mesh->o_z, mesh, mesh->o_z);
-        meshGlobalIds(mesh);
-        meshParallelGatherScatterSetup(mesh,
-                                 mesh->Nelements * mesh->Np,
-                                 mesh->globalIds,
-                                 comm,
-                                 OOGS_AUTO,
-                                 0);
+        if (rank == 0) std::cout << "Generating GNN mesh with polynomial degree " << gnnMeshPOrder << std::endl;
+        mesh = createMeshMG(nrs_->mesh, gnnMeshPOrder);
     } else {
         if (rank == 0) std::cout << "\nError: GNN polynimial degree must be <= nekRS degree\n" << std::endl;
         MPI_Abort(comm, 1);
     }
     ogs = mesh->ogs;
     fieldOffset = mesh->Np * (mesh->Nelements);
-    fieldOffset = alignStride<dfloat>(fieldOffset);
+    fieldOffset = alignStride<dlong>(fieldOffset);
 
     // allocate memory 
     N = mesh->Nelements * mesh->Np; // total number of nodes
@@ -160,6 +141,7 @@ gnn_t::gnn_t(nrs_t *nrs_, int poly_order, bool log_verbose)
             for (const auto& f : condFeatureNames) printf(" %s", f.c_str());
             printf("\n");
         }
+        printf("[RANK %d] -- The field offset is %d \n", rank, fieldOffset);
         fflush(stdout);
     }
 }
@@ -167,7 +149,7 @@ gnn_t::gnn_t(nrs_t *nrs_, int poly_order, bool log_verbose)
 gnn_t::~gnn_t()
 {
     if (verbose) std::cout << "[RANK " << rank << "] -- gnn_t destructor\n" << std::endl;
-    if (gnnMeshPOrder < nekMeshPOrder) delete mesh;
+    //if (gnnMeshPOrder < nekMeshPOrder) delete mesh;
     delete[] pos_node;
     delete[] node_element_ids;
     delete[] local_unique_mask;
@@ -186,6 +168,7 @@ gnn_t::~gnn_t()
     delete[] dirichlet_mask;
     delete[] dirichlet_values;
     delete[] boundary_id;
+    for (auto& kv : bp_buffers) delete[] kv.second;
 }
 
 void gnn_t::gnnSetup()
@@ -339,27 +322,39 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
     client->_num_dim = mesh->dim;
 
     // Get global size of data
-    int global_N, global_num_edges;
-    MPI_Allreduce(&N, &global_N, 1, MPI_INT, MPI_SUM, comm);
-    MPI_Allreduce(&num_edges, &global_num_edges, 1, MPI_INT, MPI_SUM, comm);
-    client->_N = N;
+    hlong _N, _num_edges, _field_offset;
+    hlong global_N, global_num_edges, global_field_offset;
+    _N = N;
+    _num_edges = num_edges;
+    _field_offset = fieldOffset;
+    MPI_Allreduce(&_N, &global_N, 1, MPI_HLONG, MPI_SUM, comm);
+    MPI_Allreduce(&_num_edges, &global_num_edges, 1, MPI_HLONG, MPI_SUM, comm);
+    MPI_Allreduce(&_field_offset, &global_field_offset, 1, MPI_HLONG, MPI_SUM, comm);
+    client->_N = _N;
     client->_global_N = global_N;
-    client->_num_edges = num_edges;
+    client->_num_edges = _num_edges;
     client->_global_num_edges = global_num_edges;
+    client->_field_offset = _field_offset;
+    client->_global_field_offset = global_field_offset;
 
     // Gather size of data
-    int* gathered_N = new int[size];
-    int* gathered_num_edges = new int[size];
-    int offset_N = 0;
-    int offset_num_edges = 0;
-    MPI_Allgather(&N, 1, MPI_INT, gathered_N, 1, MPI_INT, MPI_COMM_WORLD);
-    MPI_Allgather(&num_edges, 1, MPI_INT, gathered_num_edges, 1, MPI_INT, MPI_COMM_WORLD);
+    hlong* gathered_N = new hlong[size];
+    hlong* gathered_num_edges = new hlong[size];
+    hlong* gathered_field_offset = new hlong[size];
+    hlong offset_N = 0;
+    hlong offset_num_edges = 0;
+    hlong offset_field_offset = 0;
+    MPI_Allgather(&_N, 1, MPI_HLONG, gathered_N, 1, MPI_HLONG, comm);
+    MPI_Allgather(&_num_edges, 1, MPI_HLONG, gathered_num_edges, 1, MPI_HLONG, comm);
+    MPI_Allgather(&_field_offset, 1, MPI_HLONG, gathered_field_offset, 1, MPI_HLONG, comm);
     for (int i=0; i<rank; i++) {
         offset_N += gathered_N[i];
         offset_num_edges += gathered_num_edges[i];
+        offset_field_offset += gathered_field_offset[i];
     }
     client->_offset_N = offset_N;
     client->_offset_num_edges = offset_num_edges;
+    client->_offset_field_offset = offset_field_offset;
 
     // Define ADIOS2 variables to send
     auto posFloats = client->_write_io.DefineVariable<dfloat>("pos_node", 
@@ -406,17 +401,15 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
                                                             {client->_global_N},
                                                             {client->_offset_N},
                                                             {client->_N});
-    auto NpInts = client->_write_io.DefineVariable<dlong>("Np", {1}, {1}, {1});
-    auto NInts = client->_write_io.DefineVariable<dlong>("N", {_size}, {_rank}, {1});
-    auto numedgesInts = client->_write_io.DefineVariable<dlong>("num_edges", {_size}, {_rank}, {1});
+    auto NpInts = client->_write_io.DefineVariable<dlong>("Np", {1}, {0}, {1});
+    auto NInts = client->_write_io.DefineVariable<hlong>("N", {_size}, {0}, {_size});
+    auto numedgesInts = client->_write_io.DefineVariable<hlong>("num_edges", {_size}, {0}, {_size});
+    auto fieldOffsetInts = client->_write_io.DefineVariable<hlong>("field_offset", {_size}, {0}, {_size});
 
     // Write the graph data
-    //adios2::Engine graphWriter = client->_stream_io.Open("graphStream", adios2::Mode::Write);
-    adios2::Engine graphWriter = client->_write_io.Open("graph.bp", adios2::Mode::Write);
+    adios2::Engine graphWriter = client->_write_io.Open("graph_tmp.bp", adios2::Mode::Write);
     graphWriter.BeginStep();
 
-    graphWriter.Put<dlong>(NInts, N);
-    graphWriter.Put<dlong>(numedgesInts, static_cast<dlong>(num_edges));
     graphWriter.Put<dfloat>(posFloats, pos_node);
     graphWriter.Put<dlong>(locInts, local_unique_mask);
     graphWriter.Put<dlong>(haloInts, halo_unique_mask);
@@ -430,16 +423,81 @@ void gnn_t::gnnWriteADIOS(adios_client_t* client)
     graphWriter.Put<dlong>(bidInts, boundary_id);
     if (rank == 0) {
         graphWriter.Put<dlong>(NpInts, &mesh->Np);
+        graphWriter.Put<hlong>(NInts, gathered_N);
+        graphWriter.Put<hlong>(numedgesInts, gathered_num_edges);
+        graphWriter.Put<hlong>(fieldOffsetInts, gathered_field_offset);
     }
 
     graphWriter.EndStep();
     graphWriter.Close();
+    delete[] gathered_N;
+    delete[] gathered_num_edges;
+    delete[] gathered_field_offset;
     MPI_Barrier(comm);
+    if (rank == 0) {
+        std::rename("graph_tmp.bp", "graph.bp");
+    }
     if (verbose and rank == 0) printf("[RANK %d] -- done sending graph data \n", rank);
 #else
     if (verbose and rank == 0) printf("[RANK %d] -- ADIOS is not enabled!, Falling back to binary write.\n", rank);
     fflush(stdout);
     gnnWrite();
+#endif
+}
+
+// Equivalent of writeToFile or writeToFileBinary but write to ADIOS2 BP5 format
+// Write one snapshot -- one ADIOS step -- of an arbitrary set of fields into the
+// BP5 training data file.
+// NOTE: gnnWriteADIOS() must have run first. 
+void gnn_t::writeToFileBP(nrs_t* nrs,
+                          adios_client_t* client,
+                          const std::vector<bpField_t>& fields,
+                          dfloat time,
+                          int tstep)
+{
+#if defined(NEKRS_ENABLE_ADIOS)
+    MPI_Comm &comm = platform->comm.mpiComm;
+
+    if (fields.empty()) {
+        if (rank == 0) {
+            printf("[GNN WRITE BP] -- Error: no fields given to writeToFileBP\n");
+        }
+        fflush(stdout);
+        MPI_Abort(comm, 1);
+    }
+
+    // Idempotent, so the UDF does not have to special-case its first step.
+    client->openDataFile();
+
+    if (rank == 0) {
+        printf("[GNN WRITE BP] -- Writing snapshot at tstep %d and physical time %g \n",
+               tstep, time);
+    }
+
+    client->beginDataStep();
+    for (const auto& f : fields) {
+        // One buffer per name, sized on first sight of that name. A given name
+        // must keep its component count for the life of the file -- the ADIOS
+        // variable is defined once, on the first step that puts it.
+        auto it = bp_buffers.find(f.name);
+        if (it == bp_buffers.end()) {
+            it = bp_buffers.emplace(f.name, new dfloat[f.num_dim * fieldOffset]()).first;
+        }
+        interpolateField(nrs, const_cast<occa::memory&>(f.o_field), it->second, f.num_dim);
+        client->putField(f.name, it->second, f.num_dim);
+    }
+    client->putScalar("tstep", tstep);
+    client->putScalar("time", time);
+    client->endDataStep();
+
+    MPI_Barrier(comm);
+    if (rank == 0 and verbose) {
+        printf("[GNN WRITE BP] -- Done writing snapshot\n");
+    }
+#else
+    if (rank == 0) printf("[RANK %d] -- Error: Adios is not enabled!\n", rank);
+    fflush(stdout);
+    MPI_Abort(platform->comm.mpiComm, 1);
 #endif
 }
 

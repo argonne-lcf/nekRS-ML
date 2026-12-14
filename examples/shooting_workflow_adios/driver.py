@@ -5,9 +5,12 @@ from omegaconf import DictConfig, OmegaConf
 import hydra
 import subprocess
 import socket
+import logging
 from time import sleep
 from typing import Optional, Tuple
 from statistics import harmonic_mean
+
+log = logging.getLogger(__name__)
 
 
 class ShootingWorkflow:
@@ -23,6 +26,7 @@ class ShootingWorkflow:
         self.sim_nodes = ""
         self.train_nodes = ""
         self.inference_nodes = ""
+        self.infer_nodes = 0
         self.fine_tune_iter = -1
         self.inference_iter = -1
         self.nekrs_proc = {"name": "nekRS", "process": None, "status": "not running"}
@@ -62,7 +66,20 @@ class ShootingWorkflow:
         self.num_nodes = len(self.nodelist)
 
     def assignNodes(self) -> None:
-        """Assign the total nodes of the job to the different components"""
+        """Assign the total nodes of the job to the different components.
+
+        Simulation and training are concurrent, so under a clustered
+        deployment they take disjoint slices of the nodelist. Inference runs
+        afterwards, on its own, so it may use ANY nodes of the job -- how many
+        is run_args.infer_nodes, which nrsrun_<system> sets to the whole job
+        unless INFER_NODES says otherwise.
+        """
+        self.infer_nodes = int(self.cfg.run_args.infer_nodes)
+        if not 0 < self.infer_nodes <= self.num_nodes:
+            sys.exit(
+                f"run_args.infer_nodes ({self.infer_nodes}) is outside "
+                f"the {self.num_nodes} nodes in the job"
+            )
         if self.cfg.deployment == "clustered":
             self.sim_nodes = ",".join(self.nodelist[0 : self.cfg.run_args.sim_nodes])
             self.train_nodes = ",".join(
@@ -71,21 +88,22 @@ class ShootingWorkflow:
                     + self.cfg.run_args.ml_nodes
                 ]
             )
-            self.inference_nodes = str(self.train_nodes)
-            print(f"nekRS running on {self.cfg.run_args.sim_nodes} nodes:")
-            print(self.sim_nodes)
-            print(f"Training running on {self.cfg.run_args.ml_nodes} nodes:")
-            print(self.train_nodes)
-            print(f"Inference running on {self.cfg.run_args.ml_nodes} nodes:")
-            print(self.inference_nodes, "\n", flush=True)
+            log.info(f"nekRS running on {self.cfg.run_args.sim_nodes} nodes:")
+            log.info(f"{self.sim_nodes}")
+            log.info(f"Training running on {self.cfg.run_args.ml_nodes} nodes:")
+            log.info(f"{self.train_nodes}")
         else:
             self.sim_nodes = ",".join(self.nodelist)
             self.train_nodes = str(self.sim_nodes)
-            self.inference_nodes = str(self.sim_nodes)
-            print(
-                f"nekRS, training and inference running on {self.cfg.run_args.sim_nodes} nodes:"
+            log.info(
+                f"nekRS and training running on {self.cfg.run_args.sim_nodes} nodes:"
             )
-            print(self.sim_nodes, "\n", flush=True)
+            log.info(f"{self.sim_nodes}\n")
+
+        # Inference takes the first infer_nodes nodes of the job
+        self.inference_nodes = ",".join(self.nodelist[0 : self.infer_nodes])
+        log.info(f"Inference running on {self.infer_nodes} nodes:")
+        log.info(f"{self.inference_nodes}\n")
 
     def launchNekRS(self) -> None:
         """Launch the nekRS simulation"""
@@ -98,8 +116,10 @@ class ShootingWorkflow:
         )
         if self.cfg.sim.affinity:
             cmd += f"{self.cfg.sim.affinity} {self.cfg.run_args.simprocs_pn} "
+        if self.cfg.debug and self.cfg.system == "aurora":
+            cmd += "gdb-oneapi -batch -ex run -ex bt --args "
         cmd += f"{self.cfg.sim.executable} {self.cfg.sim.arguments}"
-        print("Launching nekRS ...")
+        log.info("Launching nekRS ...")
         self.nekrs_proc["process"] = subprocess.Popen(
             cmd,
             executable="/bin/bash",
@@ -113,7 +133,7 @@ class ShootingWorkflow:
             env=os.environ.copy(),
         )
         self.nekrs_proc["status"] = "running"
-        print("Done\n", flush=True)
+        log.info("Done\n")
 
     def launchTrainer(self) -> None:
         """Launch the GNN trainer"""
@@ -129,9 +149,11 @@ class ShootingWorkflow:
         )
         if self.cfg.train.affinity:
             cmd += f"{self.cfg.train.affinity} {self.cfg.run_args.simprocs_pn} {skip} "
+        if self.cfg.debug and self.cfg.system == "aurora":
+            cmd += "gdb-oneapi -batch -ex run -ex bt --args "
         cmd += f"python {self.cfg.train.executable} {self.cfg.train.arguments}"
         cmd += f" master_addr={self.train_nodes.split(',')[0]}"
-        print("Launching GNN training ...")
+        log.info("Launching GNN training ...")
         self.train_proc["process"] = subprocess.Popen(
             cmd,
             executable="/bin/bash",
@@ -145,28 +167,38 @@ class ShootingWorkflow:
             env=os.environ.copy(),
         )
         self.train_proc["status"] = "running"
-        print("Done\n", flush=True)
+        log.info("Done\n")
 
     def launchInference(self) -> None:
-        """Launch the GNN model for inference"""
-        skip = (
-            0 if self.cfg.deployment == "clustered" else self.cfg.run_args.simprocs_pn
+        """Launch the GNN model for inference.
+
+        Sized independently of training: nothing constrains the two to the
+        same rank count once the graph and the solution checkpoint are
+        repartitioned on read.
+        """
+        skip = 0
+        inferprocs = int(self.cfg.run_args.inferprocs)
+        inferprocs_pn = int(self.cfg.run_args.inferprocs_pn)
+        infer_cpu_bind = self.cfg.run_args.infer_cpu_bind
+        log.info(
+            f"Inference sizing: {inferprocs} ranks, {inferprocs_pn} per node "
+            f"(training used {self.cfg.run_args.mlprocs})"
         )
         cmd = (
             f"mpiexec "
-            + f"-n {self.cfg.run_args.mlprocs} "
-            + f"--ppn {self.cfg.run_args.mlprocs_pn} "
-            + f"--cpu-bind {self.cfg.run_args.ml_cpu_bind} "
+            + f"-n {inferprocs} "
+            + f"--ppn {inferprocs_pn} "
+            + f"--cpu-bind {infer_cpu_bind} "
             + f"--hosts {self.inference_nodes} "
         )
         if self.cfg.train.affinity:
-            cmd += f"{self.cfg.train.affinity} {self.cfg.run_args.simprocs_pn} {skip} "
+            cmd += f"{self.cfg.train.affinity} {inferprocs_pn} {skip} "
         cmd += (
             f"python {self.cfg.inference.executable} "
             + f"{self.cfg.inference.arguments} model_dir={self.run_dir}/saved_models/"
             + f" master_addr={self.inference_nodes.split(',')[0]}"
         )
-        print("\nLaunching GNN inference ...")
+        log.info("Launching GNN inference ...")
         self.infer_proc["process"] = subprocess.Popen(
             cmd,
             executable="/bin/bash",
@@ -180,7 +212,7 @@ class ShootingWorkflow:
             env=os.environ.copy(),
         )
         self.infer_proc["status"] = "running"
-        print("Done\n", flush=True)
+        log.info("Done\n")
 
     def kill_processes(self, processes: list) -> None:
         """Kill processes"""
@@ -188,7 +220,7 @@ class ShootingWorkflow:
             if proc["process"] is not None:
                 proc["process"].terminate()
                 proc["process"].wait()
-                print(f"Killed process {proc['name']}", flush=True)
+                log.info(f"Killed process {proc['name']}")
 
     def poll_processes(self, processes: list, interval: Optional[int] = 5) -> None:
         """Poll the list of processes passed to the function and return
@@ -211,14 +243,15 @@ class ShootingWorkflow:
                             else:
                                 proc["status"] = "failed"
                                 failure = True
-                        print(f"{proc['name']} status: {proc['status']}", flush=True)
+                        log.info(f"{proc['name']} status: {proc['status']}")
                 if finished == len(processes):
                     all_finished = True
+                    log.info("")
                 if failure:
                     self.kill_processes(processes)
                     sys.exit(0)
         except KeyboardInterrupt:
-            print("\nCtrl+C detected!", flush=True)
+            log.info("\nCtrl+C detected!")
             self.kill_processes(processes)
             sys.exit(0)
 
@@ -247,7 +280,9 @@ class ShootingWorkflow:
 
     def compute_fom_nekrs(self) -> float:
         """Compute the nekRS FOM from reading input and log files"""
-        with open(f"{self.log_dir}/nekrs_0.out", "r") as fh:
+        with open(
+            f"{self.log_dir}/nekrs_0.out", "r", encoding="utf-8", errors="ignore"
+        ) as fh:
             for l in fh:
                 if "unique number of gridpoints" in l:
                     num_nodes = int(l.split(":")[-1].strip())
@@ -263,24 +298,37 @@ class ShootingWorkflow:
 
     def compute_fom_train(self) -> Tuple[float, float]:
         """Compute the triaing and transfer FOM from reading log files"""
-        with open(f"{self.log_dir}/train_0.out", "r") as fh:
+        fom_train = fom_transfer = None
+        with open(
+            f"{self.log_dir}/train_0.out", "r", encoding="utf-8", errors="ignore"
+        ) as fh:
             for l in fh:
                 if "FOM_train" in l:
-                    fom_train = float(l.split("]:")[-1].split(",")[-1].split("=")[-1])
+                    fom_train = float(l.split("]:")[-1])
                 if "FOM_transfer" in l:
-                    fom_transfer = float(
-                        l.split("]:")[-1].split(",")[-1].split("=")[-1]
-                    )
+                    fom_transfer = float(l.split("]:")[-1])
+        missing = [
+            n
+            for n, v in (("FOM_train", fom_train), ("FOM_transfer", fom_transfer))
+            if v is None
+        ]
+        if missing:
+            raise RuntimeError(
+                f"{', '.join(missing)} not found in {self.log_dir}/train_0.out"
+            )
         return fom_train, fom_transfer
 
     def compute_fom_inference(self) -> float:
         """Compute the inference FOM from reading log files"""
-        with open(f"{self.log_dir}/infer_0.out", "r") as fh:
+        fom_inference = None
+        with open(
+            f"{self.log_dir}/infer_0.out", "r", encoding="utf-8", errors="ignore"
+        ) as fh:
             for l in fh:
                 if "FOM_inference" in l:
-                    fom_inference = float(
-                        l.split("]:")[-1].split(",")[-1].split("=")[-1]
-                    )
+                    fom_inference = float(l.split("]:")[-1])
+        if fom_inference is None:
+            raise RuntimeError(f"FOM_inference not found in {self.log_dir}/infer_0.out")
         return fom_inference
 
     def compute_fom(self) -> None:
@@ -288,23 +336,23 @@ class ShootingWorkflow:
         fom_nekrs = self.compute_fom_nekrs()
         fom_train, fom_transfer = self.compute_fom_train()
         fom_inference = self.compute_fom_inference()
-        print("\n\nWorkflow FOM:")
-        print(
-            f"\tFOM_nekrs [million mesh nodes x nekRS steps / nekRS time] = {fom_nekrs:.4g}"
+        log.info("Workflow FOM:")
+        log.info(
+            f"\tFOM_nekrs [million mesh nodes x nekRS steps / nekRS time] = {fom_nekrs:.3f}"
         )
-        print(
-            f"\tFOM_train [million graph nodes x train steps / train time] = {fom_train:.4g}"
+        log.info(
+            f"\tFOM_train [million graph nodes x train steps / train time] = {fom_train:.3f}"
         )
-        print(f"\tFOM_transfer [GB / transfer time] = {fom_transfer:.4g}")
-        print(
-            f"\tFOM_inference [million graph nodes x inference steps / inference time] = {fom_inference:.4g}"
+        log.info(f"\tFOM_transfer [GB / transfer time] = {fom_transfer:.3f}")
+        log.info(
+            f"\tFOM_inference [million graph nodes x inference steps / inference time] = {fom_inference:.3f}"
         )
         fom_finetune = harmonic_mean([fom_nekrs, fom_train, fom_transfer])
-        print(f"\tFOM_finetune = {fom_finetune:.4g}")
+        log.info(f"\tFOM_finetune = {fom_finetune:.3f}")
         dt_ratio = 10.0
         fom_shoot = fom_inference * dt_ratio / fom_nekrs
-        print(f"\tFOM_shoot = {fom_shoot:.4g}")
-        print("\n", flush=True)
+        log.info(f"\tFOM_shoot = {fom_shoot:.3f}")
+        log.info("\n")
 
 
 ## Main function
@@ -320,7 +368,7 @@ def main(cfg: DictConfig):
     workflow.compute_fom()
 
     # Quit
-    print("Quitting")
+    log.info("Quitting")
 
 
 ## Run main
