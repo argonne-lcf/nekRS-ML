@@ -28,9 +28,6 @@ export INSTALL_DIR=$NEKRS_HOME
 export CC=mpicc
 export CXX=mpic++
 export FC=mpif77
-OCCA_CXX=icpx
-OCCA_CXXFLAGS="-O3 -g -fdebug-info-for-profiling -gline-tables-only"
-export SYCL_ROOT=${CMPROOT}/linux
 #...
 
 #... build SmartRedis if enabled

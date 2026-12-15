@@ -2,7 +2,7 @@
 set -a
 
 if [ "$#" -ne 1 ]; then
-  echo "Usage: ./BuildMeOnAurora <path to NEKRS_HOME>"
+  echo "Usage: ./BuildMeOnCrux <path to NEKRS_HOME>"
   echo -e "If okay with the default \$HOME/.local/nekrs, press ENTER to continue"
   echo "Or press Ctrl+C to quit"
   read -r -s KEY
@@ -32,8 +32,6 @@ export INSTALL_DIR=$NEKRS_HOME
 export CC=cc
 export CXX=CC
 export FC=ftn
-OCCA_CXX=CC
-OCCA_CXXFLAGS="-O3 -g -fdebug-info-for-profiling -gline-tables-only"
 #...
 
 #... build SmartRedis if enabled
@@ -50,7 +48,7 @@ if [ ${ENABLE_SMARTREDIS} == "ON" ]; then
     cd SmartRedis
     make lib DEP_CC=cc DEP_CXX=CC
     #pip install -e .
-    cd $NEKRS_BUILD_DIR
+    cd $CWD
     echo -e "\033[35mDone building SmartRedis\033[m"
     echo
   fi 
